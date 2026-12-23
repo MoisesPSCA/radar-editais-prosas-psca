@@ -1,3 +1,6 @@
+import time
+from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
+
 import json
 import os
 import re
@@ -440,6 +443,99 @@ def montar_url_pagina(url_base: str, numero_pagina: int) -> str:
     nova_query = urlencode(qs, doseq=True)
     return urlunparse(parsed._replace(query=nova_query))
 
+MAX_PAGINAS = 30       # Até 600 editais (30 x 20)
+LIMITE_EDITAIS = 600
+headers_req = sanitizar_headers(api_headers_originais)
+
+proxima_url = (payload_pag1.get("links") or {}).get("next")
+pagina = 2
+
+while pagina <= MAX_PAGINAS and len(editais) < LIMITE_EDITAIS:
+    url_alvo = (
+        proxima_url.replace("http://", "https://", 1)
+        if proxima_url
+        else montar_url_pagina(api_url_base, pagina)
+    )
+
+    time.sleep(1.0)
+    dados_pagina = buscar_pagina_api(context, url_alvo, headers_req)
+
+    # Fallback via clique na paginação da página caso a API bloqueie o GET direto
+    if dados_pagina is None:
+        print(f"[FALLBACK] Tentando avançar pela interface para a página {pagina}...")
+        try:
+            btn_next = page.locator("a[rel='next'], button[aria-label*='Próxima'], .pagination .next a").first
+            if btn_next.is_visible(timeout=4000):
+                with page.expect_response(
+                    lambda r: "/editais" in r.url and "application/json" in (r.headers.get("content-type", "")),
+                    timeout=20000
+                ) as resp_info:
+                    btn_next.click()
+                dados_pagina = resp_info.value.json()
+        except Exception as e_ui:
+            print(f"[AVISO] Fallback UI falhou na página {pagina}: {e_ui}")
+
+    if not dados_pagina:
+        print(f"[AVISO] Paginação encerrada na página {pagina} com {len(editais)} editais.")
+        break
+
+    itens = dados_pagina.get("data", [])
+    if not itens:
+        break
+
+    # Use aqui a mesma função que você já chama para processar os itens da Página 1
+    novos = processar_itens_pagina(dados_pagina)
+    editais.extend(novos)
+    print(f"Página {pagina}: +{len(novos)} editais (total: {len(editais)})")
+
+    proxima_url = (dados_pagina.get("links") or {}).get("next")
+    if len(itens) < 20 and not proxima_url:
+        break
+
+    pagina += 1
+
+HEADERS_PROIBIDOS = {
+    "host", "content-length", "connection", "origin", "referer",
+    "accept-encoding", "sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest"
+}
+
+def sanitizar_headers(headers_originais: dict | None) -> dict:
+    limpos = {"accept": "application/json, text/plain, */*"}
+    if not headers_originais:
+        return limpos
+    for chave, valor in headers_originais.items():
+        if chave.lower().startswith(":") or chave.lower() in HEADERS_PROIBIDOS:
+            continue
+        limpos[chave] = valor
+    return limpos
+
+def montar_url_pagina(url_base: str, pagina: int) -> str:
+    parsed = urlparse(url_base)
+    qs = parse_qs(parsed.query, keep_blank_values=True)
+    if "page[number]" in qs:
+        qs["page[number]"] = [str(pagina)]
+    else:
+        qs["page"] = [str(pagina)]
+    return urlunparse(("https", parsed.netloc, parsed.path, parsed.params, urlencode(qs, doseq=True), ""))
+
+def buscar_pagina_api(context, url: str, headers: dict, tentativas: int = 3) -> dict | None:
+    for tentativa in range(1, tentativas + 1):
+        try:
+            resp = context.request.get(url, headers=headers, timeout=30000)
+            if resp.status == 200:
+                return resp.json()
+            if resp.status in (429, 500, 502, 503, 504):
+                espera = 2 ** tentativa
+                print(f"[AVISO] HTTP {resp.status} (tentativa {tentativa}/{tentativas}). Aguardando {espera}s...")
+                time.sleep(espera)
+                continue
+            print(f"[ERRO] HTTP {resp.status} em {url}")
+            return None
+        except Exception as erro:
+            espera = 2 ** tentativa
+            print(f"[AVISO] Erro de rede ({tentativa}/{tentativas}): {erro}. Aguardando {espera}s...")
+            time.sleep(espera)
+    return None
 
 def coletar_prosas():
     coletados = {}
@@ -558,6 +654,9 @@ def coletar_prosas():
 
     return list(coletados.values())[:MAX_EDITAIS]
 
+if not editais:
+    print("[ERRO] Coleta retornou 0 editais. Mantendo editais_prosas.json anterior.")
+    raise SystemExit(1)
 
 def main():
     editais = coletar_prosas()
