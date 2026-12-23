@@ -943,11 +943,7 @@
     const QUICK_UFS = [
       { code: 'Todas', label: 'Todos' },
       { code: 'Nacional', label: 'Nacional' },
-      { code: 'MG', label: 'MG' },
-      { code: 'SP', label: 'SP' },
-      { code: 'RJ', label: 'RJ' },
-      { code: 'CE', label: 'CE' },
-      { code: 'BA', label: 'BA' }
+      { code: 'AC', label: 'AC' }, { code: 'AL', label: 'AL' }, { code: 'AP', label: 'AP' }, { code: 'AM', label: 'AM' }, { code: 'BA', label: 'BA' }, { code: 'CE', label: 'CE' }, { code: 'DF', label: 'DF' }, { code: 'ES', label: 'ES' }, { code: 'GO', label: 'GO' }, { code: 'MA', label: 'MA' }, { code: 'MT', label: 'MT' }, { code: 'MS', label: 'MS' }, { code: 'MG', label: 'MG' }, { code: 'PA', label: 'PA' }, { code: 'PB', label: 'PB' }, { code: 'PR', label: 'PR' }, { code: 'PE', label: 'PE' }, { code: 'PI', label: 'PI' }, { code: 'RJ', label: 'RJ' }, { code: 'RN', label: 'RN' }, { code: 'RS', label: 'RS' }, { code: 'RO', label: 'RO' }, { code: 'RR', label: 'RR' }, { code: 'SC', label: 'SC' }, { code: 'SP', label: 'SP' }, { code: 'SE', label: 'SE' }, { code: 'TO', label: 'TO' },
     ];
 
     const UF_KEYWORDS = {
@@ -955,7 +951,7 @@
       SP: ['sp', 'são paulo', 'sao paulo', 'proac', 'promac', 'campinas', 'santos'],
       RJ: ['rj', 'rio de janeiro', 'foca', 'niterói', 'niteroi'],
       CE: ['ce', 'ceará', 'ceara', 'fortaleza', 'secult-ce', 'mecenas do ceará'],
-      BA: ['ba', 'bahia', 'salvador', 'fazcultura', 'secultba'],
+      BA: ['ba', 'bahia', 'salvador', 'fazcultura', 'secultba'], AC: ['ac', 'acre', 'rio branco'], AL: ['al', 'alagoas', 'maceió', 'maceio'], AP: ['ap', 'amapá', 'amapa', 'macapá', 'macapa'], AM: ['am', 'amazonas', 'manaus'], DF: ['df', 'distrito federal', 'brasília', 'brasilia'], ES: ['es', 'espírito santo', 'espirito santo', 'vitória', 'vitoria'], GO: ['go', 'goiás', 'goias', 'goiânia', 'goiania'], MA: ['ma', 'maranhão', 'maranhao', 'são luís', 'sao luis'], MT: ['mt', 'mato grosso', 'cuiabá', 'cuiaba'], MS: ['ms', 'mato grosso do sul', 'campo grande'], PA: ['pa', 'pará', 'para', 'belém', 'belem'], PB: ['pb', 'paraíba', 'paraiba', 'joão pessoa', 'joao pessoa'], PR: ['pr', 'paraná', 'parana', 'curitiba'], PE: ['pe', 'pernambuco', 'recife'], PI: ['pi', 'piauí', 'piaui', 'teresina'], RN: ['rn', 'rio grande do norte', 'natal'], RS: ['rs', 'rio grande do sul', 'porto alegre'], RO: ['ro', 'rondônia', 'rondonia', 'porto velho'], RR: ['rr', 'roraima', 'boa vista'], SC: ['sc', 'santa catarina', 'florianópolis', 'florianopolis'], SE: ['se', 'sergipe', 'aracaju'], TO: ['to', 'tocantins', 'palmas'],
       Nordeste: ['nordeste', 'ce', 'ba', 'pe', 'ma', 'pb', 'rn', 'al', 'se', 'pi', 'ceará', 'bahia', 'pernambuco', 'fortaleza', 'salvador', 'recife'],
       Sudeste: ['sudeste', 'mg', 'sp', 'rj', 'es', 'minas gerais', 'são paulo', 'rio de janeiro', 'espírito santo'],
       Sul: ['sul', 'pr', 'sc', 'rs', 'paraná', 'santa catarina', 'rio grande do sul'],
@@ -1169,7 +1165,7 @@
       const abr = String(grant.abrangencia || '').trim().toLowerCase();
       if (scope === 'Nacional') return abr.includes('nacional') || abr.includes('brasil');
       if (abr === scope.toLowerCase()) return true;
-      const hay = `${grant.abrangencia} ${grant.nome} ${grant.financiadora} ${grant.resumo}`.toLowerCase();
+      const rawHay = `${grant.abrangencia} ${grant.nome} ${grant.financiadora} ${grant.resumo}`; const hay = rawHay.toLowerCase(); if (/^[A-Z]{2}$/.test(scope)) { const ufRx = new RegExp('(?:^|[\s(\/\-,])' + scope + '(?:$|[\s)\/\-,.:;])'); if (ufRx.test(rawHay)) return true; const ufTerms = (UF_KEYWORDS[scope] || []).filter(t => t.length > 2); return ufTerms.some(t => hay.includes(t)); }
       const terms = UF_KEYWORDS[scope] || [scope.toLowerCase()];
       return terms.some(t => {
         if (t.length <= 2) {
