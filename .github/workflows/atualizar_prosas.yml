@@ -1,50 +1,63 @@
-name: Atualizar Editais PROSAS - P$C&A
+name: Atualizar Radar de Editais PROSAS
 
 on:
   schedule:
-    # Executa 3x ao dia no horário de Brasília (BRT = UTC-3): 08h, 14h e 20h
-    - cron: '0 11,17,23 * * *'
-  workflow_dispatch: # Permite rodar manualmente pela aba Actions do GitHub
+    - cron: "0 9 * * *"  # Diário às 06h BRT (09h UTC)
+  workflow_dispatch:
 
 permissions:
-  contents: write # Necessário para salvar o editais_prosas.json de volta no repositório
-
-concurrency:
-  group: atualizar-prosas-psca
-  cancel-in-progress: false # Evita conflito se uma execução manual coincidir com a agendada
+  contents: write
 
 jobs:
-  coletar-editais:
+  atualizar:
     runs-on: ubuntu-latest
-    timeout-minutes: 15 # Trava de segurança para não travar minutos do GitHub Actions
-
     steps:
-      - name: 1. Baixar código do repositório
-        uses: actions/checkout@v5
-
-      - name: 2. Configurar Python 3.11
-        uses: actions/setup-python@v6
+      - name: Checkout do repositório
+        uses: actions/checkout@v4
         with:
-          python-version: '3.11'
+          fetch-depth: 0
 
-      - name: 3. Instalar dependências do requirements.txt e navegador Playwright
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Instalar Playwright e Chromium
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          playwright install --with-deps chromium
+          pip install playwright
+          playwright install chromium
+          playwright install-deps chromium
 
-      - name: 4. Executar coletor automático da PROSAS (até 600 editais)
+      - name: Executar coletor PROSAS
         run: python -u coletor_prosas_psca.py
 
-      - name: 5. Publicar JSON atualizado no repositório
+      - name: Auditar JSON gerado antes do commit
+        run: |
+          echo "Diretório atual: $(pwd)"
+          find . -maxdepth 3 -name "editais_prosas.json" -ls
+          python -c "
+          import json
+          with open('editais_prosas.json', encoding='utf-8') as f:
+              d = json.load(f)
+          itens = d.get('editais', [])
+          print('Fonte:', d.get('fonte'))
+          print('Atualizado em:', d.get('atualizado_em'))
+          print('Total no JSON:', len(itens))
+          assert len(itens) > 0, 'ERRO: editais_prosas.json continua vazio!'
+          "
+
+      - name: Commit e push dos editais atualizados
         run: |
           git config --local user.name "github-actions[bot]"
           git config --local user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git status --short
           git add editais_prosas.json
           if git diff --staged --quiet; then
-            echo "Nenhuma alteração detectada nos editais."
+            echo "ERRO: Nenhuma alteração detectada em editais_prosas.json."
+            exit 1
           else
             git commit -m "chore(prosas): atualização automática de editais $(date -u +'%Y-%m-%d %H:%M UTC')"
             git pull --rebase origin main
-            git push
+            git push origin main
           fi
