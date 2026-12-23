@@ -1,183 +1,330 @@
 import json
+import os
 import re
-import time
-from datetime import datetime
-from typing import List, Dict, Optional
+import sys
+from datetime import datetime, timezone, timedelta
 from playwright.sync_api import sync_playwright
-from bs4 import BeautifulSoup
 
 URL_PROSAS = "https://prosas.com.br/editais"
 ARQUIVO_SAIDA = "editais_prosas.json"
+MAX_EDITAIS = 600
 
-# Mapeamento para as 7 áreas oficiais do Dashboard P$C&A
 MAPA_AREAS = {
     "cultura": "Cultura e Artes",
     "arte": "Cultura e Artes",
     "música": "Cultura e Artes",
+    "musica": "Cultura e Artes",
     "audiovisual": "Cultura e Artes",
     "patrimônio": "Cultura e Artes",
-    "educação": "Educação",
+    "patrimonio": "Cultura e Artes",
+    "educa": "Educação",
     "ensino": "Educação",
-    "meio ambiente": "Meio Ambiente",
-    "sustentabilidade": "Meio Ambiente",
+    "ambiente": "Meio Ambiente",
+    "sustentab": "Meio Ambiente",
     "clima": "Meio Ambiente",
     "esporte": "Esporte",
-    "assistência": "Assistência Social e Direitos Humanos",
-    "direitos humanos": "Assistência Social e Direitos Humanos",
-    "social": "Assistência Social e Direitos Humanos",
-    "inovação": "Inovação e Tecnologia",
-    "tecnologia": "Inovação e Tecnologia",
-    "startup": "Inovação e Tecnologia",
+    "inova": "Inovação e Tecnologia",
+    "tecnolog": "Inovação e Tecnologia",
     "saúde": "Saúde",
+    "saude": "Saúde",
 }
 
 
 def classificar_area(texto: str) -> str:
-    """Normaliza o texto bruto da PROSAS para uma das 7 áreas do painel."""
-    texto_lower = texto.lower()
-    for chave, area_padrao in MAPA_AREAS.items():
-        if chave in texto_lower:
-            return area_padrao
+    t = (texto or "").lower()
+    for chave, area in MAPA_AREAS.items():
+        if chave in t:
+            return area
     return "Assistência Social e Direitos Humanos"
 
 
-def extrair_valor_monetario(texto: str) -> float:
-    """Converte strings como 'R$ 1.500.000,00' ou 'R$ 40 mil' em float."""
-    if not texto:
+def normalizar_data(valor) -> str:
+    if not valor:
+        return ""
+    s = str(valor).strip()
+    m_iso = re.search(r"(\d{4}-\d{2}-\d{2})", s)
+    if m_iso:
+        return m_iso.group(1)
+    m_br = re.search(r"(\d{2})/(\d{2})/(\d{4})", s)
+    if m_br:
+        return f"{m_br.group(3)}-{m_br.group(2)}-{m_br.group(1)}"
+    return ""
+
+
+def limpar_numero(valor) -> float:
+    if isinstance(valor, (int, float)):
+        return float(valor)
+    if not valor:
         return 0.0
-    texto_limpo = texto.lower().replace("\xa0", " ")
-
-    # Padrão: R$ 40 mil / R$ 2 milhões
-    match_extenso = re.search(r"r\$\s*([\d.,]+)\s*(mil|milh[õo]es|milh[ãa]o)", texto_limpo)
-    if match_extenso:
-        num = float(match_extenso.group(1).replace(".", "").replace(",", "."))
-        fator = 1_000_000 if "milh" in match_extenso.group(2) else 1_000
-        return round(num * fator, 2)
-
-    # Padrão numérico: R$ 40.000,00
-    match_num = re.search(r"r\$\s*([\d.]+,\d{2}|\d+(?:\.\d{3})+)", texto_limpo)
-    if match_num:
-        valor_str = match_num.group(1).replace(".", "").replace(",", ".")
-        try:
-            return float(valor_str)
-        except ValueError:
-            return 0.0
-    return 0.0
+    s = re.sub(r"[^\d,\.]", "", str(valor))
+    if not s:
+        return 0.0
+    if "," in s and "." in s:
+        s = s.replace(".", "").replace(",", ".")
+    elif "," in s:
+        s = s.replace(",", ".")
+    try:
+        return float(s)
+    except ValueError:
+        return 0.0
 
 
-def extrair_data_iso(texto: str) -> Optional[str]:
-    """Converte datas no formato DD/MM/AAAA para YYYY-MM-DD."""
-    if not texto:
-        return None
-    match = re.search(r"(\d{2})/(\d{2})/(\d{4})", texto)
-    if match:
-        dia, mes, ano = match.groups()
-        return f"{ano}-{mes}-{dia}"
-    return None
+def extrair_de_json_api(payload, coletados: dict):
+    """Percorre qualquer JSON interceptado da PROSAS e extrai listas de editais."""
+    if isinstance(payload, list):
+        for item in payload:
+            extrair_de_json_api(item, coletados)
+    elif isinstance(payload, dict):
+        # Verifica se o dicionário representa um edital
+        nome = payload.get("nome") or payload.get("titulo") or payload.get("name") or payload.get("title")
+        tem_sinal_edital = any(
+            k in payload
+            for k in (
+                "data_fim", "dataFim", "data_termino", "encerramento", "inscricao_fim",
+                "patrocinador", "financiador", "valor_total", "sempre_aberto", "fluxo_continuo",
+                "areas_interesse", "publico_alvo", "slug", "url"
+            )
+        )
+        if nome and isinstance(nome, str) and len(nome.strip()) > 4 and tem_sinal_edital:
+            eid = str(payload.get("id") or payload.get("slug") or nome.strip()[:60])
+            data_fim = normalizar_data(
+                payload.get("data_fim")
+                or payload.get("dataFim")
+                or payload.get("data_termino")
+                or payload.get("inscricao_fim")
+                or payload.get("data_encerramento")
+            )
+            data_inicio = normalizar_data(
+                payload.get("data_inicio")
+                or payload.get("dataInicio")
+                or payload.get("inscricao_inicio")
+            )
+            sempre = bool(
+                payload.get("sempre_aberto")
+                or payload.get("sempreAberto")
+                or payload.get("fluxo_continuo")
+                or (not data_fim)
+            )
+            resumo = (
+                payload.get("resumo")
+                or payload.get("descricao")
+                or payload.get("objetivo")
+                or "Consulte o regulamento completo na plataforma PROSAS."
+            )
+            resumo = re.sub(r"<[^>]+>", " ", str(resumo))
+            resumo = re.sub(r"\s+", " ", resumo).strip()[:420]
+
+            financiadora = (
+                payload.get("financiadora")
+                or payload.get("financiador")
+                or payload.get("patrocinador")
+                or payload.get("instituicao")
+                or (payload.get("patrocinador", {}).get("nome") if isinstance(payload.get("patrocinador"), dict) else None)
+                or "PROSAS / Parceiro"
+            )
+            if isinstance(financiadora, dict):
+                financiadora = financiadora.get("nome") or financiadora.get("name") or "PROSAS / Parceiro"
+
+            areas_raw = payload.get("area") or payload.get("areas_interesse") or payload.get("areas") or ""
+            if isinstance(areas_raw, list):
+                areas_txt = " ".join(str(a.get("nome", a) if isinstance(a, dict) else a) for a in areas_raw)
+            else:
+                areas_txt = str(areas_raw)
+
+            quem_raw = payload.get("quem_pode") or payload.get("quemPode") or payload.get("proponentes") or ["Consultar Edital"]
+            if isinstance(quem_raw, list):
+                quem_pode = [str(q.get("nome", q) if isinstance(q, dict) else q).strip() for q in quem_raw if q]
+            else:
+                quem_pode = [p.strip() for p in re.split(r"[;|,]", str(quem_raw)) if p.strip()]
+            if not quem_pode:
+                quem_pode = ["Consultar Edital"]
+
+            slug = payload.get("slug") or payload.get("id")
+            link = payload.get("link") or payload.get("url")
+            if not link:
+                link = f"https://prosas.com.br/editais/{slug}" if slug else URL_PROSAS
+            elif isinstance(link, str) and link.startswith("/"):
+                link = f"https://prosas.com.br{link}"
+
+            abrangencia = (
+                payload.get("abrangencia")
+                or payload.get("estado")
+                or payload.get("uf")
+                or "Nacional"
+            )
+            if isinstance(abrangencia, list):
+                abrangencia = ", ".join(str(x) for x in abrangencia[:3]) or "Nacional"
+
+            coletados[eid] = {
+                "id": eid,
+                "nome": nome.strip(),
+                "area": classificar_area(f"{areas_txt} {nome} {resumo}"),
+                "resumo": resumo,
+                "quemPode": quem_pode,
+                "financiadora": str(financiadora).strip(),
+                "dataInicio": data_inicio,
+                "dataFim": data_fim,
+                "sempreAberto": sempre,
+                "valorTotal": limpar_numero(payload.get("valor_total") or payload.get("valorTotal") or payload.get("valor")),
+                "valorProjeto": limpar_numero(payload.get("valor_por_projeto") or payload.get("valorProjeto") or payload.get("valor_maximo")),
+                "abrangencia": str(abrangencia).strip() or "Nacional",
+                "link": link,
+            }
+
+        for v in payload.values():
+            if isinstance(v, (dict, list)):
+                extrair_de_json_api(v, coletados)
 
 
-def extrair_quem_pode(texto: str) -> List[str]:
-    """Identifica perfis elegíveis a partir do texto do edital."""
-    texto_lower = texto.lower()
-    perfis = []
-    mapa_perfis = {
-        "Pessoa Física": ["pessoa física", "pessoas físicas", "pf", "artista", "proponente individual"],
-        "MEI": ["mei", "microempreendedor"],
-        "OSC / ONG": ["osc", "ong", "sem fins lucrativos", "organização da sociedade civil", "associação", "instituto"],
-        "Empresa": ["empresa", "pessoa jurídica", "pj", "com fins lucrativos", "startup"],
-        "Órgão Público": ["prefeitura", "órgão público", "município", "secretaria"],
-    }
-    for perfil, termos in mapa_perfis.items():
-        if any(t in texto_lower for t in termos):
-            perfis.append(perfil)
-    return perfis if perfis else ["Consultar Edital"]
-
-
-def coletar_editais_prosas(max_paginas: int = 3) -> List[Dict]:
-    """Raspa a listagem de editais abertos na PROSAS via Playwright."""
-    editais_estruturados = []
+def coletar_prosas():
+    coletados_api = {}
+    coletados_dom = {}
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         context = browser.new_context(
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36"
+            locale="pt-BR",
+            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            viewport={"width": 1366, "height": 900},
         )
         page = context.new_page()
 
-        print(f"Acessando {URL_PROSAS}...")
+        def on_response(response):
+            try:
+                ct = response.headers.get("content-type", "")
+                if "application/json" in ct and "prosas.com.br" in response.url:
+                    data = response.json()
+                    extrair_de_json_api(data, coletados_api)
+            except Exception:
+                pass
+
+        page.on("response", on_response)
+
+        print(f"Acessando {URL_PROSAS} ...")
         page.goto(URL_PROSAS, wait_until="networkidle", timeout=60000)
-        time.sleep(3)
+        page.wait_for_timeout(4000)
 
-        # Rola a página para carregar cards dinâmicos (lazy loading)
-        for _ in range(max_paginas):
-            page.mouse.wheel(0, 3000)
-            time.sleep(2)
+        # Tenta avançar paginação / botão "Carregar mais" / rolagem até atingir MAX_EDITAIS
+        sem_novos = 0
+        for passo in range(1, 55):
+            total_atual = max(len(coletados_api), len(coletados_dom))
+            if total_atual >= MAX_EDITAIS:
+                print(f"Limite de {MAX_EDITAIS} editais atingido.")
+                break
 
-        html = page.content()
+            page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+            page.wait_for_timeout(1800)
+
+            clicou = False
+            for seletor in [
+                "button:has-text('Carregar mais')",
+                "a:has-text('Carregar mais')",
+                "button:has-text('Ver mais')",
+                "a:has-text('Próxima')",
+                "button:has-text('Próxima')",
+                "[aria-label='Next']",
+                ".pagination .next a",
+            ]:
+                try:
+                    btn = page.locator(seletor).first
+                    if btn.is_visible(timeout=800):
+                        btn.click()
+                        page.wait_for_timeout(2500)
+                        clicou = True
+                        break
+                except Exception:
+                    continue
+
+            # Extração complementar direto do DOM renderizado (fallback)
+            links_cards = page.evaluate("""() => {
+                const cards = [];
+                document.querySelectorAll("a[href*='/editais/']").forEach(a => {
+                    const href = a.getAttribute('href') || '';
+                    if (!/\\/editais\\/\\d+/.test(href) && !/\\/editais\\/[a-z0-9-]{4,}/i.test(href)) return;
+                    const box = a.closest('article, .card, .edital, li, div') || a;
+                    const texto = (box.innerText || a.innerText || '').trim();
+                    const tituloEl = box.querySelector('h1,h2,h3,h4,strong') || a;
+                    const nome = (tituloEl.innerText || '').trim();
+                    if (nome.length > 5) {
+                        cards.push({ nome, href, texto: texto.slice(0, 500) });
+                    }
+                });
+                return cards;
+            }""")
+
+            for c in links_cards:
+                href = c["href"]
+                full_link = href if href.startswith("http") else f"https://prosas.com.br{href}"
+                cid = re.sub(r"[^a-z0-9]", "", href.lower())[-24:] or c["nome"][:40]
+                if cid not in coletados_dom:
+                    txt = c["texto"]
+                    data_fim = normalizar_data(txt)
+                    sempre = ("sempre aberto" in txt.lower()) or ("fluxo contínuo" in txt.lower()) or (not data_fim)
+                    coletados_dom[cid] = {
+                        "id": cid,
+                        "nome": c["nome"],
+                        "area": classificar_area(f"{c['nome']} {txt}"),
+                        "resumo": re.sub(r"\s+", " ", txt)[:360],
+                        "quemPode": ["Consultar Edital"],
+                        "financiadora": "PROSAS / Parceiro",
+                        "dataInicio": "",
+                        "dataFim": data_fim,
+                        "sempreAberto": sempre,
+                        "valorTotal": 0,
+                        "valorProjeto": 0,
+                        "abrangencia": "Nacional",
+                        "link": full_link,
+                    }
+
+            novo_total = max(len(coletados_api), len(coletados_dom))
+            print(f"Passo {passo}: API={len(coletados_api)} | DOM={len(coletados_dom)} | clicou={clicou}")
+            if novo_total == total_atual:
+                sem_novos += 1
+                if sem_novos >= 3:
+                    break
+            else:
+                sem_novos = 0
+
         browser.close()
 
-    soup = BeautifulSoup(html, "html.parser")
-
-    # Seletores resilientes para cards de editais na PROSAS
-    cards = soup.select("a[href*='/editais/'], div.edital-card, article")
-    links_vistos = set()
-
-    for idx, card in enumerate(cards, start=1):
-        href = card.get("href") or (card.find("a")["href"] if card.find("a") else "")
-        if not href or "/editais/" not in href:
-            continue
-
-        link_completo = href if href.startswith("http") else f"https://prosas.com.br{href}"
-        if link_completo in links_vistos:
-            continue
-        links_vistos.add(link_completo)
-
-        texto_card = " ".join(card.get_text(separator=" ").split())
-        if len(texto_card) < 25:
-            continue
-
-        titulo_el = card.find(["h2", "h3", "h4", "strong"])
-        nome = titulo_el.get_text(strip=True) if titulo_el else texto_card[:90]
-
-        datas_encontradas = re.findall(r"\d{2}/\d{2}/\d{4}", texto_card)
-        data_inicio = extrair_data_iso(datas_encontradas[0]) if len(datas_encontradas) >= 2 else datetime.now().strftime("%Y-%m-%d")
-        data_fim = extrair_data_iso(datas_encontradas[-1]) if datas_encontradas else ""
-
-        valor_total = extrair_valor_monetario(texto_card)
-
-        edital = {
-            "id": f"prosas-{idx:03d}",
-            "nome": nome,
-            "area": classificar_area(texto_card),
-            "resumo": texto_card[:280] + ("..." if len(texto_card) > 280 else ""),
-            "quem_pode": extrair_quem_pode(texto_card),
-            "financiador": "PROSAS / Instituição Parceira",
-            "data_inicio": data_inicio,
-            "data_fim": data_fim,
-            "valor_total": valor_total,
-            "valor_por_projeto": 0.0,
-            "abrangencia": "Nacional",
-            "link": link_completo,
-            "status": "Aberto",
-            "atualizado_em": datetime.now().isoformat(timespec="seconds"),
-        }
-        editais_estruturados.append(edital)
-
-    return editais_estruturados
+    # Usa a fonte mais rica (API JSON interceptada tem prioridade; senão DOM)
+    lista_final = list(coletados_api.values()) if len(coletados_api) >= len(coletados_dom) else list(coletados_dom.values())
+    return lista_final[:MAX_EDITAIS]
 
 
-def salvar_json(dados: List[Dict], caminho: str = ARQUIVO_SAIDA) -> None:
-    payload = {
-        "fonte": "PROSAS",
-        "atualizado_em": datetime.now().isoformat(timespec="seconds"),
-        "total_editais": len(dados),
-        "editais": dados,
+def main():
+    editais = coletar_prosas()
+    print(f"Total coletado nesta execução: {len(editais)}")
+
+    # Trava de segurança: nunca sobrescrever um JSON bom com arquivo vazio/quebrado
+    if len(editais) < 10 and os.path.exists(ARQUIVO_SAIDA):
+        try:
+            with open(ARQUIVO_SAIDA, "r", encoding="utf-8") as f:
+                antigo = json.load(f)
+            qtd_antiga = len(antigo.get("editais", [])) if isinstance(antigo, dict) else len(antigo)
+            if qtd_antiga > len(editais):
+                print(f"AVISO: Coleta retornou apenas {len(editais)} itens (base anterior tinha {qtd_antiga}). Mantendo base anterior.")
+                sys.exit(1)
+        except Exception:
+            pass
+
+    if len(editais) == 0:
+        print("ERRO: Nenhum edital foi coletado da PROSAS. Verifique se houve bloqueio/Cloudflare nos logs.")
+        sys.exit(1)
+
+    tz_br = timezone(timedelta(hours=-3))
+    saida = {
+        "atualizado_em": datetime.now(tz_br).isoformat(),
+        "fonte": URL_PROSAS,
+        "total": len(editais),
+        "editais": editais,
     }
-    with open(caminho, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=2)
-    print(f"Sucesso: {len(dados)} editais exportados para '{caminho}'.")
+
+    with open(ARQUIVO_SAIDA, "w", encoding="utf-8") as f:
+        json.dump(saida, f, ensure_ascii=False, indent=2)
+
+    print(f"Sucesso! {len(editais)} editais salvos em {ARQUIVO_SAIDA}.")
 
 
 if __name__ == "__main__":
-    resultado = coletar_editais_prosas(max_paginas=3)
-    salvar_json(resultado)
+    main()
