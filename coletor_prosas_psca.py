@@ -2,6 +2,8 @@ import json
 import os
 import re
 import sys
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 from urllib.parse import urlencode, urlparse, parse_qs, urlunparse
 from playwright.sync_api import sync_playwright
@@ -10,6 +12,7 @@ URL_PROSAS = "https://prosas.com.br/editais"
 ARQUIVO_SAIDA = "editais_prosas.json"
 MAX_EDITAIS = 600
 MAX_PAGINAS = 30  # 30 páginas x 20 editais = 600 editais
+RESUMO_PADRAO = "Consulte o regulamento completo na Central de Editais da PROSAS."
 
 MAPA_AREAS = {
     "cultura": "Cultura e Artes",
@@ -84,6 +87,26 @@ def limpar_numero(valor) -> float:
         return float(s)
     except ValueError:
         return 0.0
+
+
+def extrair_valor_monetario_texto(texto_valor: str) -> float:
+    if not texto_valor:
+        return 0.0
+    t = str(texto_valor).strip().lower()
+    m = re.search(r"([\d\.,]+)\s*(bilh[õo]es|bilh[ãa]o|milh[õo]es|milh[ãa]o|mil)?", t)
+    if not m:
+        return 0.0
+    num = limpar_numero(m.group(1))
+    if num <= 0:
+        return 0.0
+    sufixo = m.group(2) or ""
+    if sufixo.startswith("bilh"):
+        num *= 1e9
+    elif sufixo.startswith("milh"):
+        num *= 1e6
+    elif sufixo == "mil":
+        num *= 1e3
+    return float(num)
 
 
 def limpar_html(texto) -> str:
@@ -330,7 +353,7 @@ def processar_payload_prosas(payload, coletados: dict, log_schema: bool = False)
                 or ""
             ).strip()
         if not financiadora:
-            for k_fin in ("nome_incentivador", "incentivador", "patrocinador", "financiadora", "financiador", "instituicao"):
+            for k_fin in ("nome_incentivador", "nome_empresa", "incentivador", "patrocinador", "financiadora", "financiador", "instituicao"):
                 vf = attrs.get(k_fin)
                 if isinstance(vf, dict):
                     financiadora = str(vf.get("nome") or vf.get("name") or "").strip()
@@ -350,7 +373,7 @@ def processar_payload_prosas(payload, coletados: dict, log_schema: bool = False)
             or ""
         )[:420]
         if not resumo:
-            resumo = "Consulte o regulamento completo na Central de Editais da PROSAS."
+            resumo = RESUMO_PADRAO
 
         data_inicio = normalizar_data(
             attrs.get("inicio_inscricoes")
@@ -360,7 +383,10 @@ def processar_payload_prosas(payload, coletados: dict, log_schema: bool = False)
             or attrs.get("dataInicio")
         )
         data_fim = normalizar_data(
-            attrs.get("fim_inscricoes")
+            attrs.get("encerramento_das_inscricoes")
+            or attrs.get("data_limite_inscricao_sem_rascunho")
+            or attrs.get("prazo")
+            or attrs.get("fim_inscricoes")
             or attrs.get("data_fim_inscricao")
             or attrs.get("data_fim")
             or attrs.get("data_termino")
@@ -378,6 +404,7 @@ def processar_payload_prosas(payload, coletados: dict, log_schema: bool = False)
         sempre_aberto = (
             flag_sempre is True
             or str(flag_sempre).lower() in ("true", "sim", "1")
+            or "sempre" in str(attrs.get("prazo") or "").lower()
             or (not data_fim)
         )
 
@@ -431,6 +458,176 @@ def processar_payload_prosas(payload, coletados: dict, log_schema: bool = False)
     return novos
 
 
+def enriquecer_editais(editais: list, auth: str | None) -> None:
+    if not editais:
+        return
+
+    ua = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    )
+    headers_api = {
+        "Accept": "application/json",
+        "User-Agent": ua,
+        "Origin": "https://prosas.com.br",
+        "Referer": "https://prosas.com.br/editais",
+    }
+    if auth:
+        headers_api["Authorization"] = auth
+
+    headers_html = {
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "User-Agent": ua,
+        "Referer": "https://prosas.com.br/editais",
+    }
+
+    re_total = re.compile(
+        r"(?:montante(?:\s+total)?|or[çc]amento(?:\s+total)?|recursos?\s+dispon[íi]ve(?:l|is)|valor\s+total|investimento\s+total|fundo\s+total)[^R$]{0,50}R\$\s*([\d\.,]+(?:\s*(?:bilh[õo]es|bilh[ãa]o|milh[õo]es|milh[ãa]o|mil))?)",
+        re.IGNORECASE,
+    )
+    re_projeto = re.compile(
+        r"(?:valor\s+m[áa]ximo(?:\s+por\s+projeto)?|por\s+projeto|apoio\s+de\s+at[ée]|at[ée]\s+R\$\s*(?=[\d\.,])|teto\s+(?:de|por\s+projeto))[^R$]{0,40}R\$\s*([\d\.,]+(?:\s*(?:bilh[õo]es|bilh[ãa]o|milh[õo]es|milh[ãa]o|mil))?)",
+        re.IGNORECASE,
+    )
+    re_meta_desc = re.compile(
+        r'<meta\s+name=["\']description["\']\s+content=["\']([^"\']+)["\']',
+        re.IGNORECASE,
+    )
+
+    def processar_um(idx: int, edital: dict):
+        eid = edital.get("id")
+        if not eid:
+            return
+
+        # 1. Tenta API de detalhes do edital
+        url_api = f"https://prosas.com.br/selecao/api/v2/third_party/oportunidades/{eid}"
+        try:
+            req = urllib.request.Request(url_api, headers=headers_api, method="GET")
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                if resp.status == 200:
+                    payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    data = payload.get("data") if isinstance(payload, dict) else None
+                    attrs = data.get("attributes") if isinstance(data, dict) else None
+                    if isinstance(attrs, dict):
+                        if idx == 0:
+                            print("Campos detalhe 1º edital:", list(attrs.keys()))
+
+                        if edital.get("valorTotal", 0) == 0:
+                            vt = limpar_numero(
+                                attrs.get("valor_total")
+                                or attrs.get("valorTotal")
+                                or attrs.get("valor_disponivel")
+                                or attrs.get("orcamento")
+                                or attrs.get("valor")
+                            )
+                            if vt > 0:
+                                edital["valorTotal"] = vt
+
+                        if edital.get("valorProjeto", 0) == 0:
+                            vp = limpar_numero(
+                                attrs.get("valor_maximo_por_projeto")
+                                or attrs.get("valor_por_projeto")
+                                or attrs.get("valorProjeto")
+                                or attrs.get("valor_maximo")
+                                or attrs.get("valor_maximo_projeto")
+                                or attrs.get("valor_minimo")
+                                or attrs.get("valor_teto")
+                                or attrs.get("teto_projeto")
+                            )
+                            if vp > 0:
+                                edital["valorProjeto"] = vp
+
+                        if not edital.get("resumo") or edital.get("resumo") == RESUMO_PADRAO:
+                            res = limpar_html(
+                                attrs.get("descricao")
+                                or attrs.get("resumo")
+                                or attrs.get("objetivo")
+                                or attrs.get("sobre")
+                                or attrs.get("apresentacao")
+                                or ""
+                            )[:420]
+                            if res:
+                                edital["resumo"] = res
+
+                        if not edital.get("dataFim"):
+                            df = normalizar_data(
+                                attrs.get("encerramento_das_inscricoes")
+                                or attrs.get("data_limite_inscricao_sem_rascunho")
+                                or attrs.get("prazo")
+                                or attrs.get("fim_inscricoes")
+                                or attrs.get("data_fim_inscricao")
+                                or attrs.get("data_fim")
+                                or attrs.get("data_termino")
+                                or attrs.get("termino_inscricoes")
+                                or attrs.get("data_encerramento")
+                                or attrs.get("dataFim")
+                            )
+                            if df:
+                                edital["dataFim"] = df
+                                edital["sempreAberto"] = False
+
+                        texto_geral = f"{edital.get('nome', '')} {edital.get('resumo', '')}"
+                        if not edital.get("abrangencia") or edital.get("abrangencia") == "Nacional":
+                            nova_abr = normalizar_abrangencia(attrs, texto_geral)
+                            if nova_abr:
+                                edital["abrangencia"] = nova_abr
+
+                        if not edital.get("quemPode") or edital.get("quemPode") == ["Consultar Edital"]:
+                            novos_perfis = normalizar_perfis(attrs, texto_geral)
+                            if novos_perfis and novos_perfis != ["Consultar Edital"]:
+                                edital["quemPode"] = novos_perfis
+        except Exception:
+            pass
+
+        # 2. Fallback via HTML público caso ainda não tenha valores financeiros
+        if edital.get("valorTotal", 0) == 0 and edital.get("valorProjeto", 0) == 0:
+            link = edital.get("link") or f"https://prosas.com.br/editais/{eid}"
+            try:
+                req_html = urllib.request.Request(link, headers=headers_html, method="GET")
+                with urllib.request.urlopen(req_html, timeout=12) as resp_html:
+                    if resp_html.status == 200:
+                        html = resp_html.read().decode("utf-8", errors="replace")
+                        if not edital.get("resumo") or edital.get("resumo") == RESUMO_PADRAO:
+                            m_desc = re_meta_desc.search(html)
+                            if m_desc:
+                                desc_limpa = limpar_html(m_desc.group(1))[:420]
+                                if desc_limpa:
+                                    edital["resumo"] = desc_limpa
+
+                        texto_plano = limpar_html(html)
+                        m_tot = re_total.search(texto_plano)
+                        if m_tot:
+                            vt = extrair_valor_monetario_texto(m_tot.group(1))
+                            if vt > 0:
+                                edital["valorTotal"] = vt
+
+                        m_proj = re_projeto.search(texto_plano)
+                        if m_proj:
+                            vp = extrair_valor_monetario_texto(m_proj.group(1))
+                            if vp > 0:
+                                edital["valorProjeto"] = vp
+            except Exception:
+                pass
+
+    print(f"Enriquecendo {len(editais)} editais (API de detalhe + fallback HTML)...")
+    with ThreadPoolExecutor(max_workers=12) as executor:
+        futures = [executor.submit(processar_um, idx, ed) for idx, ed in enumerate(editais)]
+        for fut in as_completed(futures):
+            try:
+                fut.result()
+            except Exception:
+                pass
+
+    com_prazo = sum(1 for e in editais if e.get("dataFim"))
+    com_total = sum(1 for e in editais if (e.get("valorTotal") or 0) > 0)
+    com_proj = sum(1 for e in editais if (e.get("valorProjeto") or 0) > 0)
+    print(
+        f"Resumo enriquecimento: {com_prazo}/{len(editais)} com dataFim | "
+        f"{com_total}/{len(editais)} com valorTotal > 0 | "
+        f"{com_proj}/{len(editais)} com valorProjeto > 0"
+    )
+
+
 def montar_url_pagina(url_base: str, numero_pagina: int) -> str:
     parsed = urlparse(url_base)
     qs = parse_qs(parsed.query, keep_blank_values=True)
@@ -467,7 +664,7 @@ def coletar_prosas():
         context.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
         page = context.new_page()
         page.route("**/*.{png,jpg,jpeg,gif,webp,svg,woff,woff2,ttf}", lambda route: route.abort())
-        
+
         def on_request(request):
             if "oportunidades/inscricoes_abertas" in request.url:
                 if not estado["url_endpoint"]:
@@ -558,7 +755,9 @@ def coletar_prosas():
 
         browser.close()
 
-    return list(coletados.values())[:MAX_EDITAIS]
+    lista = list(coletados.values())[:MAX_EDITAIS]
+    enriquecer_editais(lista, estado["auth"])
+    return lista
 
 
 def main():
