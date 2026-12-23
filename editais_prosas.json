@@ -1,6 +1,10 @@
-{
-  "fonte": "PROSAS",
-  "atualizado_em": "2026-12-23T12:48:05",
-  "total_editais": 0,
-  "editais": []
-}
+python - <<'PY'
+import json
+
+with open("editais_prosas.json", encoding="utf-8") as f:
+    data = json.load(f)
+
+editais = data.get("editais", [])
+print(f"Editais no arquivo: {len(editais)}")
+assert editais, "O JSON continua vazio; não publique a correção ainda."
+PY
