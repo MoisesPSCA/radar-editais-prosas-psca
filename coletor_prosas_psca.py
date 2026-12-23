@@ -466,7 +466,8 @@ def coletar_prosas():
         )
         context.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
         page = context.new_page()
-
+        page.route("**/*.{png,jpg,jpeg,gif,webp,svg,woff,woff2,ttf}", lambda route: route.abort())
+        
         def on_request(request):
             if "oportunidades/inscricoes_abertas" in request.url:
                 if not estado["url_endpoint"]:
@@ -525,28 +526,29 @@ def coletar_prosas():
                 break
 
             url_pag = montar_url_pagina(url_base, pagina)
-            resultado = page.evaluate(
-                """async ({ url, auth }) => {
-                    const headers = { 'Accept': 'application/json' };
-                    if (auth) headers['Authorization'] = auth;
-                    const r = await fetch(url, { headers, credentials: 'include' });
-                    let body = null;
-                    try { body = await r.json(); } catch (e) {}
-                    return { ok: r.ok, status: r.status, body };
-                }""",
-                {"url": url_pag, "auth": estado["auth"]},
-            )
-
-            if not resultado or not resultado.get("ok") or not resultado.get("body"):
-                print(f"Página {pagina} encerrada (status={resultado.get('status') if resultado else 'erro'}).")
+           headers_req = {"Accept": "application/json", "Origin": "https://prosas.com.br", "Referer": "https://prosas.com.br/editais"}
+            if estado["auth"]:
+                headers_req["Authorization"] = estado["auth"]
+            body = None
+            ultimo_status = "erro"
+            for tentativa in range(2):
+                try:
+                    resp_api = context.request.get(url_pag, headers=headers_req, timeout=30000)
+                    ultimo_status = resp_api.status
+                    if resp_api.ok:
+                        body = resp_api.json()
+                        break
+                except Exception as exc:
+                    ultimo_status = f"erro: {exc}"
+                page.wait_for_timeout(800)
+            if not body:
+                print(f"Página {pagina} encerrada (status={ultimo_status}).")
                 break
-
-            qtd_na_pagina = len(resultado["body"].get("data") or [])
+            qtd_na_pagina = len(body.get("data") or [])
             if qtd_na_pagina == 0:
                 print(f"Página {pagina} vazia — fim da lista de editais abertos.")
                 break
-
-            novos = processar_payload_prosas(resultado["body"], coletados)
+            novos = processar_payload_prosas(body, coletados)
             print(f"Página {pagina}: +{novos} novos (total: {len(coletados)})")
 
             if novos == 0:
@@ -588,7 +590,7 @@ def main():
     }
 
     with open(ARQUIVO_SAIDA, "w", encoding="utf-8") as f:
-        json.dump(saida, f, ensure_ascii=False, indent=2)
+        json.dump(saida, f, ensure_ascii=False, separators=(",", ":"))
 
     print(f"Sucesso! {len(editais)} editais salvos em {ARQUIVO_SAIDA}.")
 
