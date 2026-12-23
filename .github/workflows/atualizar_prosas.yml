@@ -2,31 +2,54 @@ name: Atualizar Radar de Editais PROSAS
 
 on:
   schedule:
-    - cron: "0 9 * * *"  # Diário às 06h BRT (09h UTC)
+    - cron: "0 11,17,23 * * *"
   workflow_dispatch:
+  push:
+    branches: ["main"]
+    paths:
+      - "index.html"
+      - "editais_prosas.json"
+      - ".nojekyll"
 
 permissions:
   contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
 
 jobs:
   atualizar:
+    if: github.event_name != 'push'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout do repositório
         uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          fetch-depth: 1
 
       - name: Configurar Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+          cache: "pip"
 
-      - name: Instalar Playwright e Chromium
+      - name: Cache do Playwright
+        id: playwright-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ hashFiles('requirements.txt') }}
+
+      - name: Instalar dependências e Chromium
         run: |
           python -m pip install --upgrade pip
-          pip install playwright
-          playwright install chromium
+          pip install -r requirements.txt
+          if [ "${{ steps.playwright-cache.outputs.cache-hit }}" != "true" ]; then
+            playwright install chromium
+          fi
           playwright install-deps chromium
 
       - name: Executar coletor PROSAS
@@ -34,8 +57,6 @@ jobs:
 
       - name: Auditar JSON gerado antes do commit
         run: |
-          echo "Diretório atual: $(pwd)"
-          find . -maxdepth 3 -name "editais_prosas.json" -ls
           python -c "
           import json
           with open('editais_prosas.json', encoding='utf-8') as f:
@@ -51,13 +72,45 @@ jobs:
         run: |
           git config --local user.name "github-actions[bot]"
           git config --local user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git status --short
           git add editais_prosas.json
           if git diff --staged --quiet; then
-            echo "ERRO: Nenhuma alteração detectada em editais_prosas.json."
-            exit 1
+            echo "Nenhuma alteração detectada em editais_prosas.json."
+            exit 0
           else
             git commit -m "chore(prosas): atualização automática de editais $(date -u +'%Y-%m-%d %H:%M UTC')"
             git pull --rebase origin main
             git push origin main
           fi
+
+  deploy:
+    needs: atualizar
+    if: always() && (needs.atualizar.result == 'success' || needs.atualizar.result == 'skipped')
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout do repositório
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 1
+
+      - name: Preparar arquivos do dashboard
+        run: |
+          mkdir -p _site
+          cp index.html _site/
+          cp editais_prosas.json _site/
+          touch _site/.nojekyll
+
+      - name: Configurar GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Enviar artefato do Pages
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: "_site"
+
+      - name: Publicar no GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
