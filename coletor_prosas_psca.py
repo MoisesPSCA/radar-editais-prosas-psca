@@ -514,7 +514,7 @@ def enriquecer_editais(editais: list, auth: str | None) -> None:
 
                         if edital.get("valorTotal", 0) == 0:
                             vt = limpar_numero(
-                                attrs.get("valor_total")
+                                attrs.get("valor_total_disponivel") or attrs.get("valor_total")
                                 or attrs.get("valorTotal")
                                 or attrs.get("valor_disponivel")
                                 or attrs.get("orcamento")
@@ -525,7 +525,7 @@ def enriquecer_editais(editais: list, auth: str | None) -> None:
 
                         if edital.get("valorProjeto", 0) == 0:
                             vp = limpar_numero(
-                                attrs.get("valor_maximo_por_projeto")
+                                attrs.get("valor_limite") or attrs.get("valor_maximo_por_projeto")
                                 or attrs.get("valor_por_projeto")
                                 or attrs.get("valorProjeto")
                                 or attrs.get("valor_maximo")
@@ -551,7 +551,7 @@ def enriquecer_editais(editais: list, auth: str | None) -> None:
 
                         if not edital.get("dataFim"):
                             df = normalizar_data(
-                                attrs.get("encerramento_das_inscricoes")
+                                attrs.get("data_final_inscricoes") or attrs.get("encerramento_das_inscricoes")
                                 or attrs.get("data_limite_inscricao_sem_rascunho")
                                 or attrs.get("prazo")
                                 or attrs.get("fim_inscricoes")
@@ -576,6 +576,23 @@ def enriquecer_editais(editais: list, auth: str | None) -> None:
                             novos_perfis = normalizar_perfis(attrs, texto_geral)
                             if novos_perfis and novos_perfis != ["Consultar Edital"]:
                                 edital["quemPode"] = novos_perfis
+
+                        if edital.get("valorTotal", 0) == 0 or edital.get("valorProjeto", 0) == 0:
+                            desc_api = limpar_html(attrs.get("descricao") or attrs.get("resumo") or "")
+                            if desc_api:
+                                if edital.get("valorTotal", 0) == 0:
+                                    m_tot_api = re_total.search(desc_api)
+                                    if m_tot_api:
+                                        vt_api = extrair_valor_monetario_texto(m_tot_api.group(1))
+                                        if vt_api > 0:
+                                            edital["valorTotal"] = vt_api
+                                if edital.get("valorProjeto", 0) == 0:
+                                    m_proj_api = re_projeto.search(desc_api)
+                                    if m_proj_api:
+                                        vp_api = extrair_valor_monetario_texto(m_proj_api.group(1))
+                                        if vp_api > 0:
+                                            edital["valorProjeto"] = vp_api
+                        return
         except Exception:
             pass
 
