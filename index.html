@@ -1165,7 +1165,7 @@
       const abr = String(grant.abrangencia || '').trim().toLowerCase();
       if (scope === 'Nacional') return abr.includes('nacional') || abr.includes('brasil');
       if (abr === scope.toLowerCase()) return true;
-      const rawHay = `${grant.abrangencia} ${grant.nome} ${grant.financiadora} ${grant.resumo}`; const hay = rawHay.toLowerCase(); if (/^[A-Z]{2}$/.test(scope)) { const ufRx = new RegExp('(?:^|[\s(/,.:;-])' + scope + '(?:$|[\s)/,.:;-])'); if (ufRx.test(rawHay)) return true; const ufTerms = (UF_KEYWORDS[scope] || []).filter(t => t.length > 2); return ufTerms.some(t => hay.includes(t)); }
+      const rawHay = `${grant.abrangencia} ${grant.nome} ${grant.financiadora} ${grant.resumo}`; const hay = rawHay.toLowerCase(); if (/^[A-Z]{2}$/.test(scope)) { const ufRx = new RegExp('(?:^|[ (/,:;.-])' + scope + '(?:$|[ )/,:;.-])'); if (ufRx.test(rawHay)) return true; const ufTerms = (UF_KEYWORDS[scope] || []).filter(t => t.length > 2); return ufTerms.some(t => hay.includes(t)); }
       const terms = UF_KEYWORDS[scope] || [scope.toLowerCase()];
       return terms.some(t => {
         if (t.length <= 2) {
