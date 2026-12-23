@@ -526,7 +526,7 @@ def coletar_prosas():
                 break
 
             url_pag = montar_url_pagina(url_base, pagina)
-           headers_req = {"Accept": "application/json", "Origin": "https://prosas.com.br", "Referer": "https://prosas.com.br/editais"}
+            headers_req = {"Accept": "application/json", "Origin": "https://prosas.com.br", "Referer": "https://prosas.com.br/editais"}
             if estado["auth"]:
                 headers_req["Authorization"] = estado["auth"]
             body = None
