@@ -3,11 +3,13 @@ import os
 import re
 import sys
 from datetime import datetime, timezone, timedelta
+from urllib.parse import urlencode, urlparse, parse_qs, urlunparse
 from playwright.sync_api import sync_playwright
 
 URL_PROSAS = "https://prosas.com.br/editais"
 ARQUIVO_SAIDA = "editais_prosas.json"
 MAX_EDITAIS = 600
+MAX_PAGINAS = 30  # 30 páginas x 20 editais = 600 editais
 
 MAPA_AREAS = {
     "cultura": "Cultura e Artes",
@@ -17,17 +19,32 @@ MAPA_AREAS = {
     "audiovisual": "Cultura e Artes",
     "patrimônio": "Cultura e Artes",
     "patrimonio": "Cultura e Artes",
+    "literatura": "Cultura e Artes",
+    "teatro": "Cultura e Artes",
+    "dança": "Cultura e Artes",
+    "danca": "Cultura e Artes",
     "educa": "Educação",
     "ensino": "Educação",
+    "pesquisa": "Educação",
     "ambiente": "Meio Ambiente",
     "sustentab": "Meio Ambiente",
     "clima": "Meio Ambiente",
+    "ecolog": "Meio Ambiente",
     "esporte": "Esporte",
+    "lazer": "Esporte",
     "inova": "Inovação e Tecnologia",
     "tecnolog": "Inovação e Tecnologia",
+    "ciência": "Inovação e Tecnologia",
+    "ciencia": "Inovação e Tecnologia",
+    "startup": "Inovação e Tecnologia",
+    "empreendedor": "Inovação e Tecnologia",
     "saúde": "Saúde",
     "saude": "Saúde",
 }
+
+ESTADOS_NORDESTE = {"AL", "BA", "CE", "MA", "PB", "PE", "PI", "RN", "SE"}
+ESTADOS_SUL = {"PR", "RS", "SC"}
+ESTADOS_NORTE = {"AC", "AM", "AP", "PA", "RO", "RR", "TO"}
 
 
 def classificar_area(texto: str) -> str:
@@ -69,115 +86,368 @@ def limpar_numero(valor) -> float:
         return 0.0
 
 
-def extrair_de_json_api(payload, coletados: dict):
-    """Percorre qualquer JSON interceptado da PROSAS e extrai editais."""
-    if isinstance(payload, list):
-        for item in payload:
-            extrair_de_json_api(item, coletados)
-    elif isinstance(payload, dict):
+def limpar_html(texto) -> str:
+    if not texto:
+        return ""
+    limpo = re.sub(r"<[^>]+>", " ", str(texto))
+    return re.sub(r"\s+", " ", limpo).strip()
+
+
+def normalizar_perfis(attrs: dict, texto_geral: str) -> list:
+    perfis = []
+
+    def adicionar(p):
+        if p and p not in perfis:
+            perfis.append(p)
+
+    # 1. Verifica campos booleanos típicos da PROSAS (ex: aceita_pf, permite_mei...)
+    for k, v in attrs.items():
+        kl = k.lower()
+        if v is True or str(v).lower() in ("sim", "true", "1"):
+            if "fisica" in kl or "pf" in kl or "individu" in kl:
+                adicionar("Pessoa Física")
+            if "mei" in kl:
+                adicionar("MEI")
+            if "osc" in kl or "ong" in kl or "sem_fins" in kl or "social" in kl:
+                adicionar("OSC / ONG")
+            if "empresa" in kl or "juridica" in kl or "pj" in kl or "com_fins" in kl:
+                adicionar("Empresa")
+            if "coletivo" in kl or "grupo" in kl:
+                adicionar("Coletivos")
+            if "public" in kl or "prefeitura" in kl or "governo" in kl:
+                adicionar("Órgão Público")
+
+    # 2. Verifica campos de lista ou texto (quem_pode, proponentes, elegiveis, etc.)
+    brutos = []
+    for chave in (
+        "quem_pode", "quemPode", "proponentes", "tipos_proponente", "tipo_proponente",
+        "tipo_empreendedores", "empreendedores", "publico_alvo", "elegibilidade", "perfis"
+    ):
+        val = attrs.get(chave)
+        if isinstance(val, list):
+            for item in val:
+                brutos.append(item.get("nome", item) if isinstance(item, dict) else str(item))
+        elif isinstance(val, str) and val.strip():
+            brutos.extend(re.split(r"[;|,]", val))
+
+    for b in brutos:
+        bl = str(b).lower().strip()
+        if not bl:
+            continue
+        if "física" in bl or "fisica" in bl or bl == "pf":
+            adicionar("Pessoa Física")
+        elif "mei" in bl or "microempreendedor" in bl:
+            adicionar("MEI")
+        elif "osc" in bl or "ong" in bl or "sem fins" in bl or "associa" in bl or "instituto" in bl or "funda" in bl:
+            adicionar("OSC / ONG")
+        elif "empresa" in bl or "jurídica" in bl or "juridica" in bl or "com fins" in bl or bl == "pj":
+            adicionar("Empresa")
+        elif "coletivo" in bl or "grupo" in bl:
+            adicionar("Coletivos")
+        elif "público" in bl or "publico" in bl or "prefeitura" in bl or "município" in bl:
+            adicionar("Órgão Público")
+        elif len(bl) <= 35:
+            adicionar(str(b).strip())
+
+    # 3. Fallback leve pelo texto geral caso a API não detalhe os perfis
+    if not perfis:
+        tl = (texto_geral or "").lower()
+        if "pessoa física" in tl or "pessoas físicas" in tl:
+            adicionar("Pessoa Física")
+        if "mei" in re.findall(r"\bmei\b", tl):
+            adicionar("MEI")
+        if "osc" in re.findall(r"\bosc\b", tl) or "ong" in re.findall(r"\bong\b", tl) or "sem fins lucrativos" in tl:
+            adicionar("OSC / ONG")
+        if "empresa" in tl or "pessoa jurídica" in tl:
+            adicionar("Empresa")
+
+    return perfis or ["Consultar Edital"]
+
+
+def normalizar_abrangencia(attrs: dict, texto_geral: str) -> str:
+    if attrs.get("nacional") is True or attrs.get("todo_brasil") is True:
+        return "Nacional"
+
+    cand = (
+        attrs.get("abrangencia")
+        or attrs.get("estado")
+        or attrs.get("uf")
+        or attrs.get("estados")
+        or attrs.get("ufs")
+        or attrs.get("regiao")
+        or attrs.get("local_atuacao")
+        or ""
+    )
+    if isinstance(cand, list):
+        cand_str = ", ".join(
+            str(x.get("sigla") or x.get("uf") or x.get("nome") or x)
+            if isinstance(x, dict) else str(x)
+            for x in cand
+        )
+    elif isinstance(cand, dict):
+        cand_str = str(cand.get("sigla") or cand.get("uf") or cand.get("nome") or "")
+    else:
+        cand_str = str(cand)
+
+    s = cand_str.strip()
+    sl = s.lower()
+    if not s or "nacional" in sl or "brasil" in sl or "todo" in sl:
+        # Verifica se há menção clara de UF única no título/resumo
+        for uf in ("MG", "SP", "RJ"):
+            if re.search(rf"\b{uf}\b", texto_geral):
+                return uf
+        return "Nacional"
+
+    for uf in ("MG", "SP", "RJ"):
+        if re.search(rf"\b{uf}\b", s.upper()):
+            return uf
+    if "minas gerais" in sl or "belo horizonte" in sl:
+        return "MG"
+    if "são paulo" in sl or "sao paulo" in sl:
+        return "SP"
+    if "rio de janeiro" in sl:
+        return "RJ"
+
+    ufs_encontradas = set(re.findall(r"\b([A-Z]{2})\b", s.upper()))
+    if len(ufs_encontradas) >= 4:
+        return "Nacional"
+    if ufs_encontradas and ufs_encontradas.issubset(ESTADOS_NORDESTE):
+        return "Nordeste"
+    if ufs_encontradas and ufs_encontradas.issubset(ESTADOS_SUL):
+        return "Sul"
+    if ufs_encontradas and ufs_encontradas.issubset(ESTADOS_NORTE):
+        return "Norte"
+    if "nordeste" in sl:
+        return "Nordeste"
+    if "sul" in sl:
+        return "Sul"
+    if "norte" in sl:
+        return "Norte"
+
+    return s[:30] or "Nacional"
+
+
+def resolver_relacionamento(rels: dict, included_map: dict, chaves_possiveis: tuple) -> list:
+    resultados = []
+    for k, v in (rels or {}).items():
+        kl = k.lower()
+        if not any(c in kl for c in chaves_possiveis):
+            continue
+        data = v.get("data") if isinstance(v, dict) else None
+        if isinstance(data, dict):
+            data = [data]
+        if isinstance(data, list):
+            for ref in data:
+                if not isinstance(ref, dict):
+                    continue
+                rtype = str(ref.get("type", "")).lower()
+                rid = str(ref.get("id", ""))
+                alvo = included_map.get((rtype, rid)) or included_map.get(("*", rid))
+                if alvo:
+                    resultados.append(alvo)
+    return resultados
+
+
+def processar_payload_prosas(payload, coletados: dict, log_schema: bool = False) -> int:
+    if not isinstance(payload, dict):
+        return 0
+
+    items = payload.get("data")
+    if not isinstance(items, list):
+        for alt in ("oportunidades", "editais", "results", "items"):
+            if isinstance(payload.get(alt), list):
+                items = payload[alt]
+                break
+    if not isinstance(items, list):
+        return 0
+
+    # Indexa o bloco "included" do padrão JSON:API (area_interesses, incentivador, etc.)
+    included_map = {}
+    for inc in payload.get("included") or []:
+        if not isinstance(inc, dict):
+            continue
+        itype = str(inc.get("type", "")).lower()
+        iid = str(inc.get("id", ""))
+        iattrs = inc.get("attributes") if isinstance(inc.get("attributes"), dict) else inc
+        if iid:
+            included_map[(itype, iid)] = iattrs
+            included_map[("*", iid)] = iattrs
+
+    if log_schema and items:
+        primeiro = items[0]
+        attrs0 = primeiro.get("attributes") if isinstance(primeiro.get("attributes"), dict) else primeiro
+        print("Campos encontrados no 1º edital (attributes):", list(attrs0.keys())[:25])
+        if isinstance(primeiro.get("relationships"), dict):
+            print("Relacionamentos encontrados:", list(primeiro["relationships"].keys()))
+
+    novos = 0
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+
+        attrs = item.get("attributes") if isinstance(item.get("attributes"), dict) else item
+        rels = item.get("relationships") if isinstance(item.get("relationships"), dict) else {}
+
+        eid = str(item.get("id") or attrs.get("id") or attrs.get("slug") or "")
+
         nome = (
-            payload.get("nome")
-            or payload.get("titulo")
-            or payload.get("name")
-            or payload.get("title")
+            attrs.get("nome_edital")
+            or attrs.get("nome")
+            or attrs.get("titulo")
+            or attrs.get("name")
+            or attrs.get("title")
+            or ""
         )
-        tem_sinal_edital = any(
-            k in payload
-            for k in (
-                "data_fim", "dataFim", "data_termino", "encerramento", "inscricao_fim",
-                "patrocinador", "financiador", "valor_total", "sempre_aberto", "fluxo_continuo",
-                "areas_interesse", "publico_alvo", "slug", "url", "data_inicio", "inscricoes"
-            )
+        nome = limpar_html(nome)
+        if not nome:
+            continue
+        if not eid:
+            eid = re.sub(r"[^a-z0-9]", "", nome.lower())[:32]
+
+        # Resolve áreas de interesse via included ou attributes
+        areas_objs = resolver_relacionamento(rels, included_map, ("area", "tema", "ods"))
+        areas_nomes = [
+            str(a.get("nome") or a.get("titulo") or a.get("name") or "")
+            for a in areas_objs
+        ]
+        for k_area in ("area", "areas", "area_interesse", "areas_interesse", "area_interesses"):
+            va = attrs.get(k_area)
+            if isinstance(va, list):
+                areas_nomes.extend(str(x.get("nome", x) if isinstance(x, dict) else x) for x in va)
+            elif isinstance(va, str):
+                areas_nomes.append(va)
+        areas_txt = " ".join(x for x in areas_nomes if x)
+
+        # Resolve financiador / incentivador via included ou attributes
+        inc_objs = resolver_relacionamento(rels, included_map, ("incentivador", "patrocinador", "financiador", "organizacao"))
+        financiadora = ""
+        if inc_objs:
+            financiadora = str(
+                inc_objs[0].get("nome")
+                or inc_objs[0].get("nome_fantasia")
+                or inc_objs[0].get("razao_social")
+                or inc_objs[0].get("name")
+                or ""
+            ).strip()
+        if not financiadora:
+            for k_fin in ("nome_incentivador", "incentivador", "patrocinador", "financiadora", "financiador", "instituicao"):
+                vf = attrs.get(k_fin)
+                if isinstance(vf, dict):
+                    financiadora = str(vf.get("nome") or vf.get("name") or "").strip()
+                elif isinstance(vf, str) and vf.strip():
+                    financiadora = vf.strip()
+                if financiadora:
+                    break
+        if not financiadora:
+            financiadora = "PROSAS / Parceiro"
+
+        resumo = limpar_html(
+            attrs.get("resumo")
+            or attrs.get("descricao")
+            or attrs.get("objetivo")
+            or attrs.get("sobre")
+            or attrs.get("apresentacao")
+            or ""
+        )[:420]
+        if not resumo:
+            resumo = "Consulte o regulamento completo na Central de Editais da PROSAS."
+
+        data_inicio = normalizar_data(
+            attrs.get("inicio_inscricoes")
+            or attrs.get("data_inicio_inscricao")
+            or attrs.get("data_inicio")
+            or attrs.get("inscricao_inicio")
+            or attrs.get("dataInicio")
         )
-        if nome and isinstance(nome, str) and len(nome.strip()) > 4 and tem_sinal_edital:
-            eid = str(payload.get("id") or payload.get("slug") or nome.strip()[:60])
-            data_fim = normalizar_data(
-                payload.get("data_fim")
-                or payload.get("dataFim")
-                or payload.get("data_termino")
-                or payload.get("inscricao_fim")
-                or payload.get("data_encerramento")
-            )
-            data_inicio = normalizar_data(
-                payload.get("data_inicio")
-                or payload.get("dataInicio")
-                or payload.get("inscricao_inicio")
-            )
-            sempre = bool(
-                payload.get("sempre_aberto")
-                or payload.get("sempreAberto")
-                or payload.get("fluxo_continuo")
-                or (not data_fim)
-            )
-            resumo = (
-                payload.get("resumo")
-                or payload.get("descricao")
-                or payload.get("objetivo")
-                or "Consulte o regulamento completo na plataforma PROSAS."
-            )
-            resumo = re.sub(r"<[^>]+>", " ", str(resumo))
-            resumo = re.sub(r"\s+", " ", resumo).strip()[:420]
+        data_fim = normalizar_data(
+            attrs.get("fim_inscricoes")
+            or attrs.get("data_fim_inscricao")
+            or attrs.get("data_fim")
+            or attrs.get("data_termino")
+            or attrs.get("termino_inscricoes")
+            or attrs.get("data_encerramento")
+            or attrs.get("dataFim")
+        )
 
-            financiadora = (
-                payload.get("financiadora")
-                or payload.get("financiador")
-                or payload.get("patrocinador")
-                or payload.get("instituicao")
-                or "PROSAS / Parceiro"
-            )
-            if isinstance(financiadora, dict):
-                financiadora = financiadora.get("nome") or financiadora.get("name") or "PROSAS / Parceiro"
+        flag_sempre = (
+            attrs.get("sempre_aberto")
+            or attrs.get("inscricao_continua")
+            or attrs.get("fluxo_continuo")
+            or attrs.get("sempreAberto")
+        )
+        sempre_aberto = (
+            flag_sempre is True
+            or str(flag_sempre).lower() in ("true", "sim", "1")
+            or (not data_fim)
+        )
 
-            areas_raw = payload.get("area") or payload.get("areas_interesse") or payload.get("areas") or ""
-            if isinstance(areas_raw, list):
-                areas_txt = " ".join(str(a.get("nome", a) if isinstance(a, dict) else a) for a in areas_raw)
+        valor_total = limpar_numero(
+            attrs.get("valor_total")
+            or attrs.get("valorTotal")
+            or attrs.get("orcamento")
+            or attrs.get("valor_disponivel")
+            or attrs.get("valor")
+        )
+        valor_projeto = limpar_numero(
+            attrs.get("valor_por_projeto")
+            or attrs.get("valorProjeto")
+            or attrs.get("valor_maximo")
+            or attrs.get("valor_maximo_projeto")
+            or attrs.get("teto_projeto")
+        )
+
+        slug = attrs.get("slug") or ""
+        link = attrs.get("url") or attrs.get("link") or attrs.get("url_edital") or ""
+        if isinstance(link, str) and link.startswith("/"):
+            link = f"https://prosas.com.br{link}"
+        if not link:
+            if slug and eid and not str(slug).startswith(eid):
+                link = f"https://prosas.com.br/editais/{eid}-{slug}"
+            elif slug:
+                link = f"https://prosas.com.br/editais/{slug}"
             else:
-                areas_txt = str(areas_raw)
+                link = f"https://prosas.com.br/editais/{eid}"
 
-            quem_raw = payload.get("quem_pode") or payload.get("quemPode") or payload.get("proponentes") or ["Consultar Edital"]
-            if isinstance(quem_raw, list):
-                quem_pode = [str(q.get("nome", q) if isinstance(q, dict) else q).strip() for q in quem_raw if q]
-            else:
-                quem_pode = [p.strip() for p in re.split(r"[;|,]", str(quem_raw)) if p.strip()]
-            if not quem_pode:
-                quem_pode = ["Consultar Edital"]
+        texto_geral = f"{nome} {resumo} {areas_txt}"
+        if eid not in coletados:
+            novos += 1
 
-            slug = payload.get("slug") or payload.get("id")
-            link = payload.get("link") or payload.get("url")
-            if not link:
-                link = f"https://prosas.com.br/editais/{slug}" if slug else URL_PROSAS
-            elif isinstance(link, str) and link.startswith("/"):
-                link = f"https://prosas.com.br{link}"
+        coletados[eid] = {
+            "id": eid,
+            "nome": nome,
+            "area": classificar_area(f"{areas_txt} {nome} {resumo}"),
+            "resumo": resumo,
+            "quemPode": normalizar_perfis(attrs, texto_geral),
+            "financiadora": financiadora,
+            "dataInicio": data_inicio,
+            "dataFim": data_fim,
+            "sempreAberto": sempre_aberto,
+            "valorTotal": valor_total,
+            "valorProjeto": valor_projeto,
+            "abrangencia": normalizar_abrangencia(attrs, texto_geral),
+            "link": link,
+        }
 
-            abrangencia = payload.get("abrangencia") or payload.get("estado") or payload.get("uf") or "Nacional"
-            if isinstance(abrangencia, list):
-                abrangencia = ", ".join(str(x) for x in abrangencia[:3]) or "Nacional"
+    return novos
 
-            coletados[eid] = {
-                "id": eid,
-                "nome": nome.strip(),
-                "area": classificar_area(f"{areas_txt} {nome} {resumo}"),
-                "resumo": resumo,
-                "quemPode": quem_pode,
-                "financiadora": str(financiadora).strip(),
-                "dataInicio": data_inicio,
-                "dataFim": data_fim,
-                "sempreAberto": sempre,
-                "valorTotal": limpar_numero(payload.get("valor_total") or payload.get("valorTotal") or payload.get("valor")),
-                "valorProjeto": limpar_numero(payload.get("valor_por_projeto") or payload.get("valorProjeto") or payload.get("valor_maximo")),
-                "abrangencia": str(abrangencia).strip() or "Nacional",
-                "link": link,
-            }
 
-        for v in payload.values():
-            if isinstance(v, (dict, list)):
-                extrair_de_json_api(v, coletados)
+def montar_url_pagina(url_base: str, numero_pagina: int) -> str:
+    parsed = urlparse(url_base)
+    qs = parse_qs(parsed.query, keep_blank_values=True)
+    qs["page[page]"] = [str(numero_pagina)]
+    if "page[size]" not in qs:
+        qs["page[size]"] = ["20"]
+    nova_query = urlencode(qs, doseq=True)
+    return urlunparse(parsed._replace(query=nova_query))
 
 
 def coletar_prosas():
-    coletados_api = {}
-    coletados_dom = {}
-    urls_json_vistas = []
+    coletados = {}
+    estado = {
+        "auth": None,
+        "url_endpoint": None,
+        "primeira_resposta": None,
+    }
 
     with sync_playwright() as p:
         browser = p.chromium.launch(
@@ -197,130 +467,96 @@ def coletar_prosas():
         context.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
         page = context.new_page()
 
+        def on_request(request):
+            if "oportunidades/inscricoes_abertas" in request.url:
+                if not estado["url_endpoint"]:
+                    estado["url_endpoint"] = request.url
+                auth = request.headers.get("authorization")
+                if auth:
+                    estado["auth"] = auth
+
         def on_response(response):
             try:
-                ct = response.headers.get("content-type", "")
-                if "json" in ct.lower() and "prosas" in response.url.lower():
-                    if len(urls_json_vistas) < 15:
-                        urls_json_vistas.append(f"{response.status} {response.url}")
-                    if response.status == 200:
-                        data = response.json()
-                        extrair_de_json_api(data, coletados_api)
+                if "/auth/oauth2/token" in response.url and response.status == 200:
+                    data_tok = response.json()
+                    tok = data_tok.get("access_token")
+                    if tok and not estado["auth"]:
+                        estado["auth"] = f"Bearer {tok}"
+
+                if "oportunidades/inscricoes_abertas" in response.url and response.status == 200:
+                    if not estado["url_endpoint"]:
+                        estado["url_endpoint"] = response.url
+                    if estado["primeira_resposta"] is None:
+                        estado["primeira_resposta"] = response.json()
             except Exception:
                 pass
 
+        page.on("request", on_request)
         page.on("response", on_response)
 
         print(f"Acessando {URL_PROSAS} ...")
         resp = page.goto(URL_PROSAS, wait_until="domcontentloaded", timeout=60000)
-        status_http = resp.status if resp else "sem resposta"
-        page.wait_for_timeout(6000)
+        print(f"HTTP status: {resp.status if resp else 'N/A'} | Título: {page.title()}")
 
-        titulo_pagina = page.title()
-        print(f"HTTP status: {status_http} | Título da página: {titulo_pagina}")
+        # Aguarda o carregamento inicial dos editais na própria página pública
+        for _ in range(20):
+            if estado["primeira_resposta"] is not None:
+                break
+            page.wait_for_timeout(500)
 
-        # Tenta fechar banner de cookies caso cubra botões
-        for sel_cookie in ["button:has-text('Aceitar')", "button:has-text('Entendi')", "button:has-text('Continuar')"]:
-            try:
-                btn_c = page.locator(sel_cookie).first
-                if btn_c.is_visible(timeout=500):
-                    btn_c.click()
-                    page.wait_for_timeout(500)
-            except Exception:
-                pass
+        if estado["primeira_resposta"] is None:
+            print("ERRO: A página abriu, mas o carregamento inicial de editais não chegou em 10s.")
+            browser.close()
+            return []
 
-        sem_novos = 0
-        for passo in range(1, 55):
-            total_atual = max(len(coletados_api), len(coletados_dom))
-            if total_atual >= MAX_EDITAIS:
-                print(f"Limite de {MAX_EDITAIS} editais atingido.")
+        novos_p1 = processar_payload_prosas(estado["primeira_resposta"], coletados, log_schema=True)
+        meta = estado["primeira_resposta"].get("meta") if isinstance(estado["primeira_resposta"], dict) else {}
+        print(f"Página 1: +{novos_p1} editais (total: {len(coletados)}) | meta={meta}")
+
+        url_base = estado["url_endpoint"] or (
+            "https://prosas.com.br/selecao/api/v2/third_party/oportunidades/inscricoes_abertas"
+            "?include=area_interesses%2Cincentivador&page%5Bpage%5D=1&page%5Bsize%5D=20&sort="
+        )
+
+        # Avança as páginas dentro da própria sessão do navegador (100% gratuito)
+        for pagina in range(2, MAX_PAGINAS + 1):
+            if len(coletados) >= MAX_EDITAIS:
+                print(f"Limite configurado de {MAX_EDITAIS} editais atingido.")
                 break
 
-            page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-            page.wait_for_timeout(2000)
+            url_pag = montar_url_pagina(url_base, pagina)
+            resultado = page.evaluate(
+                """async ({ url, auth }) => {
+                    const headers = { 'Accept': 'application/json' };
+                    if (auth) headers['Authorization'] = auth;
+                    const r = await fetch(url, { headers, credentials: 'include' });
+                    let body = null;
+                    try { body = await r.json(); } catch (e) {}
+                    return { ok: r.ok, status: r.status, body };
+                }""",
+                {"url": url_pag, "auth": estado["auth"]},
+            )
 
-            clicou = False
-            for seletor in [
-                "button:has-text('Carregar mais')",
-                "a:has-text('Carregar mais')",
-                "button:has-text('Ver mais')",
-                "a:has-text('Próxima')",
-                "button:has-text('Próxima')",
-                "[aria-label='Next']",
-                ".pagination .next a",
-            ]:
-                try:
-                    btn = page.locator(seletor).first
-                    if btn.is_visible(timeout=800):
-                        btn.click()
-                        page.wait_for_timeout(2500)
-                        clicou = True
-                        break
-                except Exception:
-                    continue
+            if not resultado or not resultado.get("ok") or not resultado.get("body"):
+                print(f"Página {pagina} encerrada (status={resultado.get('status') if resultado else 'erro'}).")
+                break
 
-            links_cards = page.evaluate("""() => {
-                const cards = [];
-                document.querySelectorAll("a[href*='/editais/']").forEach(a => {
-                    const href = a.getAttribute('href') || '';
-                    if (!/\\/editais\\/\\d+/.test(href) && !/\\/editais\\/[a-z0-9-]{4,}/i.test(href)) return;
-                    const box = a.closest('article, .card, .edital, li, div') || a;
-                    const texto = (box.innerText || a.innerText || '').trim();
-                    const tituloEl = box.querySelector('h1,h2,h3,h4,strong') || a;
-                    const nome = (tituloEl.innerText || '').trim();
-                    if (nome.length > 5) {
-                        cards.push({ nome, href, texto: texto.slice(0, 500) });
-                    }
-                });
-                return cards;
-            }""")
+            qtd_na_pagina = len(resultado["body"].get("data") or [])
+            if qtd_na_pagina == 0:
+                print(f"Página {pagina} vazia — fim da lista de editais abertos.")
+                break
 
-            for c in links_cards:
-                href = c["href"]
-                full_link = href if href.startswith("http") else f"https://prosas.com.br{href}"
-                cid = re.sub(r"[^a-z0-9]", "", href.lower())[-24:] or c["nome"][:40]
-                if cid not in coletados_dom:
-                    txt = c["texto"]
-                    data_fim = normalizar_data(txt)
-                    sempre = ("sempre aberto" in txt.lower()) or ("fluxo contínuo" in txt.lower()) or (not data_fim)
-                    coletados_dom[cid] = {
-                        "id": cid,
-                        "nome": c["nome"],
-                        "area": classificar_area(f"{c['nome']} {txt}"),
-                        "resumo": re.sub(r"\s+", " ", txt)[:360],
-                        "quemPode": ["Consultar Edital"],
-                        "financiadora": "PROSAS / Parceiro",
-                        "dataInicio": "",
-                        "dataFim": data_fim,
-                        "sempreAberto": sempre,
-                        "valorTotal": 0,
-                        "valorProjeto": 0,
-                        "abrangencia": "Nacional",
-                        "link": full_link,
-                    }
+            novos = processar_payload_prosas(resultado["body"], coletados)
+            print(f"Página {pagina}: +{novos} novos (total: {len(coletados)})")
 
-            novo_total = max(len(coletados_api), len(coletados_dom))
-            print(f"Passo {passo}: API={len(coletados_api)} | DOM={len(coletados_dom)} | clicou={clicou}")
-            if novo_total == total_atual:
-                sem_novos += 1
-                if sem_novos >= 3:
-                    break
-            else:
-                sem_novos = 0
+            if novos == 0:
+                break
 
-        if len(coletados_api) == 0 and len(coletados_dom) == 0:
-            print("=== DIAGNÓSTICO DE FALHA ===")
-            print("URLs JSON interceptadas:", urls_json_vistas)
-            print("Trecho visível da página:", page.inner_text("body")[:600].replace("\n", " "))
+            page.wait_for_timeout(400)
 
         browser.close()
 
-    lista_final = (
-        list(coletados_api.values())
-        if len(coletados_api) >= len(coletados_dom)
-        else list(coletados_dom.values())
-    )
-    return lista_final[:MAX_EDITAIS]
+    return list(coletados.values())[:MAX_EDITAIS]
 
 
 def main():
@@ -339,14 +575,15 @@ def main():
             pass
 
     if len(editais) == 0:
-        print("ERRO: Nenhum edital foi coletado da PROSAS. Veja o bloco DIAGNOSTICO DE FALHA acima.")
+        print("ERRO: Nenhum edital foi coletado da PROSAS.")
         sys.exit(1)
 
     tz_br = timezone(timedelta(hours=-3))
     saida = {
-        "atualizado_em": datetime.now(tz_br).isoformat(),
         "fonte": URL_PROSAS,
+        "atualizado_em": datetime.now(tz_br).isoformat(),
         "total": len(editais),
+        "total_editais": len(editais),
         "editais": editais,
     }
 
