@@ -70,19 +70,23 @@ def limpar_numero(valor) -> float:
 
 
 def extrair_de_json_api(payload, coletados: dict):
-    """Percorre qualquer JSON interceptado da PROSAS e extrai listas de editais."""
+    """Percorre qualquer JSON interceptado da PROSAS e extrai editais."""
     if isinstance(payload, list):
         for item in payload:
             extrair_de_json_api(item, coletados)
     elif isinstance(payload, dict):
-        # Verifica se o dicionário representa um edital
-        nome = payload.get("nome") or payload.get("titulo") or payload.get("name") or payload.get("title")
+        nome = (
+            payload.get("nome")
+            or payload.get("titulo")
+            or payload.get("name")
+            or payload.get("title")
+        )
         tem_sinal_edital = any(
             k in payload
             for k in (
                 "data_fim", "dataFim", "data_termino", "encerramento", "inscricao_fim",
                 "patrocinador", "financiador", "valor_total", "sempre_aberto", "fluxo_continuo",
-                "areas_interesse", "publico_alvo", "slug", "url"
+                "areas_interesse", "publico_alvo", "slug", "url", "data_inicio", "inscricoes"
             )
         )
         if nome and isinstance(nome, str) and len(nome.strip()) > 4 and tem_sinal_edital:
@@ -119,7 +123,6 @@ def extrair_de_json_api(payload, coletados: dict):
                 or payload.get("financiador")
                 or payload.get("patrocinador")
                 or payload.get("instituicao")
-                or (payload.get("patrocinador", {}).get("nome") if isinstance(payload.get("patrocinador"), dict) else None)
                 or "PROSAS / Parceiro"
             )
             if isinstance(financiadora, dict):
@@ -146,12 +149,7 @@ def extrair_de_json_api(payload, coletados: dict):
             elif isinstance(link, str) and link.startswith("/"):
                 link = f"https://prosas.com.br{link}"
 
-            abrangencia = (
-                payload.get("abrangencia")
-                or payload.get("estado")
-                or payload.get("uf")
-                or "Nacional"
-            )
+            abrangencia = payload.get("abrangencia") or payload.get("estado") or payload.get("uf") or "Nacional"
             if isinstance(abrangencia, list):
                 abrangencia = ", ".join(str(x) for x in abrangencia[:3]) or "Nacional"
 
@@ -179,32 +177,58 @@ def extrair_de_json_api(payload, coletados: dict):
 def coletar_prosas():
     coletados_api = {}
     coletados_dom = {}
+    urls_json_vistas = []
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
+        browser = p.chromium.launch(
+            headless=True,
+            args=[
+                "--disable-blink-features=AutomationControlled",
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+            ],
+        )
         context = browser.new_context(
             locale="pt-BR",
+            timezone_id="America/Sao_Paulo",
             user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
             viewport={"width": 1366, "height": 900},
         )
+        context.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
         page = context.new_page()
 
         def on_response(response):
             try:
                 ct = response.headers.get("content-type", "")
-                if "application/json" in ct and "prosas.com.br" in response.url:
-                    data = response.json()
-                    extrair_de_json_api(data, coletados_api)
+                if "json" in ct.lower() and "prosas" in response.url.lower():
+                    if len(urls_json_vistas) < 15:
+                        urls_json_vistas.append(f"{response.status} {response.url}")
+                    if response.status == 200:
+                        data = response.json()
+                        extrair_de_json_api(data, coletados_api)
             except Exception:
                 pass
 
         page.on("response", on_response)
 
         print(f"Acessando {URL_PROSAS} ...")
-        page.goto(URL_PROSAS, wait_until="networkidle", timeout=60000)
-        page.wait_for_timeout(4000)
+        resp = page.goto(URL_PROSAS, wait_until="domcontentloaded", timeout=60000)
+        status_http = resp.status if resp else "sem resposta"
+        page.wait_for_timeout(6000)
 
-        # Tenta avançar paginação / botão "Carregar mais" / rolagem até atingir MAX_EDITAIS
+        titulo_pagina = page.title()
+        print(f"HTTP status: {status_http} | Título da página: {titulo_pagina}")
+
+        # Tenta fechar banner de cookies caso cubra botões
+        for sel_cookie in ["button:has-text('Aceitar')", "button:has-text('Entendi')", "button:has-text('Continuar')"]:
+            try:
+                btn_c = page.locator(sel_cookie).first
+                if btn_c.is_visible(timeout=500):
+                    btn_c.click()
+                    page.wait_for_timeout(500)
+            except Exception:
+                pass
+
         sem_novos = 0
         for passo in range(1, 55):
             total_atual = max(len(coletados_api), len(coletados_dom))
@@ -213,7 +237,7 @@ def coletar_prosas():
                 break
 
             page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-            page.wait_for_timeout(1800)
+            page.wait_for_timeout(2000)
 
             clicou = False
             for seletor in [
@@ -235,7 +259,6 @@ def coletar_prosas():
                 except Exception:
                     continue
 
-            # Extração complementar direto do DOM renderizado (fallback)
             links_cards = page.evaluate("""() => {
                 const cards = [];
                 document.querySelectorAll("a[href*='/editais/']").forEach(a => {
@@ -285,10 +308,18 @@ def coletar_prosas():
             else:
                 sem_novos = 0
 
+        if len(coletados_api) == 0 and len(coletados_dom) == 0:
+            print("=== DIAGNÓSTICO DE FALHA ===")
+            print("URLs JSON interceptadas:", urls_json_vistas)
+            print("Trecho visível da página:", page.inner_text("body")[:600].replace("\n", " "))
+
         browser.close()
 
-    # Usa a fonte mais rica (API JSON interceptada tem prioridade; senão DOM)
-    lista_final = list(coletados_api.values()) if len(coletados_api) >= len(coletados_dom) else list(coletados_dom.values())
+    lista_final = (
+        list(coletados_api.values())
+        if len(coletados_api) >= len(coletados_dom)
+        else list(coletados_dom.values())
+    )
     return lista_final[:MAX_EDITAIS]
 
 
@@ -296,20 +327,19 @@ def main():
     editais = coletar_prosas()
     print(f"Total coletado nesta execução: {len(editais)}")
 
-    # Trava de segurança: nunca sobrescrever um JSON bom com arquivo vazio/quebrado
     if len(editais) < 10 and os.path.exists(ARQUIVO_SAIDA):
         try:
             with open(ARQUIVO_SAIDA, "r", encoding="utf-8") as f:
                 antigo = json.load(f)
             qtd_antiga = len(antigo.get("editais", [])) if isinstance(antigo, dict) else len(antigo)
             if qtd_antiga > len(editais):
-                print(f"AVISO: Coleta retornou apenas {len(editais)} itens (base anterior tinha {qtd_antiga}). Mantendo base anterior.")
+                print(f"AVISO: Coleta retornou {len(editais)} itens (base anterior tinha {qtd_antiga}). Mantendo base anterior.")
                 sys.exit(1)
         except Exception:
             pass
 
     if len(editais) == 0:
-        print("ERRO: Nenhum edital foi coletado da PROSAS. Verifique se houve bloqueio/Cloudflare nos logs.")
+        print("ERRO: Nenhum edital foi coletado da PROSAS. Veja o bloco DIAGNOSTICO DE FALHA acima.")
         sys.exit(1)
 
     tz_br = timezone(timedelta(hours=-3))
