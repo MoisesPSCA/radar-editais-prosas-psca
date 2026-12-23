@@ -2,7 +2,6 @@ import json
 import os
 import re
 import sys
-import time
 from datetime import datetime, timezone, timedelta
 from urllib.parse import urlencode, urlparse, parse_qs, urlunparse
 from playwright.sync_api import sync_playwright
@@ -11,11 +10,6 @@ URL_PROSAS = "https://prosas.com.br/editais"
 ARQUIVO_SAIDA = "editais_prosas.json"
 MAX_EDITAIS = 600
 MAX_PAGINAS = 30  # 30 páginas x 20 editais = 600 editais
-
-HEADERS_PROIBIDOS = {
-    "host", "content-length", "connection", "origin", "referer",
-    "accept-encoding", "sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest",
-}
 
 MAPA_AREAS = {
     "cultura": "Cultura e Artes",
@@ -198,6 +192,7 @@ def normalizar_abrangencia(attrs: dict, texto_geral: str) -> str:
     s = cand_str.strip()
     sl = s.lower()
     if not s or "nacional" in sl or "brasil" in sl or "todo" in sl:
+        # Verifica se há menção clara de UF única no título/resumo
         for uf in ("MG", "SP", "RJ"):
             if re.search(rf"\b{uf}\b", texto_geral):
                 return uf
@@ -266,6 +261,7 @@ def processar_payload_prosas(payload, coletados: dict, log_schema: bool = False)
     if not isinstance(items, list):
         return 0
 
+    # Indexa o bloco "included" do padrão JSON:API (area_interesses, incentivador, etc.)
     included_map = {}
     for inc in payload.get("included") or []:
         if not isinstance(inc, dict):
@@ -334,12 +330,268 @@ def processar_payload_prosas(payload, coletados: dict, log_schema: bool = False)
                 or ""
             ).strip()
         if not financiadora:
-            for k_fin in (
-                "nome_empresa", "nome_incentivador", "incentivador",
-                "patrocinador", "financiadora", "financiador", "instituicao"
-            ):
+            for k_fin in ("nome_incentivador", "incentivador", "patrocinador", "financiadora", "financiador", "instituicao"):
                 vf = attrs.get(k_fin)
                 if isinstance(vf, dict):
                     financiadora = str(vf.get("nome") or vf.get("name") or "").strip()
                 elif isinstance(vf, str) and vf.strip():
-                    financiadora = vf.strip
+                    financiadora = vf.strip()
+                if financiadora:
+                    break
+        if not financiadora:
+            financiadora = "PROSAS / Parceiro"
+
+        resumo = limpar_html(
+            attrs.get("resumo")
+            or attrs.get("descricao")
+            or attrs.get("objetivo")
+            or attrs.get("sobre")
+            or attrs.get("apresentacao")
+            or ""
+        )[:420]
+        if not resumo:
+            resumo = "Consulte o regulamento completo na Central de Editais da PROSAS."
+
+        data_inicio = normalizar_data(
+            attrs.get("inicio_inscricoes")
+            or attrs.get("data_inicio_inscricao")
+            or attrs.get("data_inicio")
+            or attrs.get("inscricao_inicio")
+            or attrs.get("dataInicio")
+        )
+        data_fim = normalizar_data(
+            attrs.get("fim_inscricoes")
+            or attrs.get("data_fim_inscricao")
+            or attrs.get("data_fim")
+            or attrs.get("data_termino")
+            or attrs.get("termino_inscricoes")
+            or attrs.get("data_encerramento")
+            or attrs.get("dataFim")
+        )
+
+        flag_sempre = (
+            attrs.get("sempre_aberto")
+            or attrs.get("inscricao_continua")
+            or attrs.get("fluxo_continuo")
+            or attrs.get("sempreAberto")
+        )
+        sempre_aberto = (
+            flag_sempre is True
+            or str(flag_sempre).lower() in ("true", "sim", "1")
+            or (not data_fim)
+        )
+
+        valor_total = limpar_numero(
+            attrs.get("valor_total")
+            or attrs.get("valorTotal")
+            or attrs.get("orcamento")
+            or attrs.get("valor_disponivel")
+            or attrs.get("valor")
+        )
+        valor_projeto = limpar_numero(
+            attrs.get("valor_por_projeto")
+            or attrs.get("valorProjeto")
+            or attrs.get("valor_maximo")
+            or attrs.get("valor_maximo_projeto")
+            or attrs.get("teto_projeto")
+        )
+
+        slug = attrs.get("slug") or ""
+        link = attrs.get("url") or attrs.get("link") or attrs.get("url_edital") or ""
+        if isinstance(link, str) and link.startswith("/"):
+            link = f"https://prosas.com.br{link}"
+        if not link:
+            if slug and eid and not str(slug).startswith(eid):
+                link = f"https://prosas.com.br/editais/{eid}-{slug}"
+            elif slug:
+                link = f"https://prosas.com.br/editais/{slug}"
+            else:
+                link = f"https://prosas.com.br/editais/{eid}"
+
+        texto_geral = f"{nome} {resumo} {areas_txt}"
+        if eid not in coletados:
+            novos += 1
+
+        coletados[eid] = {
+            "id": eid,
+            "nome": nome,
+            "area": classificar_area(f"{areas_txt} {nome} {resumo}"),
+            "resumo": resumo,
+            "quemPode": normalizar_perfis(attrs, texto_geral),
+            "financiadora": financiadora,
+            "dataInicio": data_inicio,
+            "dataFim": data_fim,
+            "sempreAberto": sempre_aberto,
+            "valorTotal": valor_total,
+            "valorProjeto": valor_projeto,
+            "abrangencia": normalizar_abrangencia(attrs, texto_geral),
+            "link": link,
+        }
+
+    return novos
+
+
+def montar_url_pagina(url_base: str, numero_pagina: int) -> str:
+    parsed = urlparse(url_base)
+    qs = parse_qs(parsed.query, keep_blank_values=True)
+    qs["page[page]"] = [str(numero_pagina)]
+    if "page[size]" not in qs:
+        qs["page[size]"] = ["20"]
+    nova_query = urlencode(qs, doseq=True)
+    return urlunparse(parsed._replace(query=nova_query))
+
+
+def coletar_prosas():
+    coletados = {}
+    estado = {
+        "auth": None,
+        "url_endpoint": None,
+        "primeira_resposta": None,
+    }
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(
+            headless=True,
+            args=[
+                "--disable-blink-features=AutomationControlled",
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+            ],
+        )
+        context = browser.new_context(
+            locale="pt-BR",
+            timezone_id="America/Sao_Paulo",
+            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            viewport={"width": 1366, "height": 900},
+        )
+        context.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
+        page = context.new_page()
+
+        def on_request(request):
+            if "oportunidades/inscricoes_abertas" in request.url:
+                if not estado["url_endpoint"]:
+                    estado["url_endpoint"] = request.url
+                auth = request.headers.get("authorization")
+                if auth:
+                    estado["auth"] = auth
+
+        def on_response(response):
+            try:
+                if "/auth/oauth2/token" in response.url and response.status == 200:
+                    data_tok = response.json()
+                    tok = data_tok.get("access_token")
+                    if tok and not estado["auth"]:
+                        estado["auth"] = f"Bearer {tok}"
+
+                if "oportunidades/inscricoes_abertas" in response.url and response.status == 200:
+                    if not estado["url_endpoint"]:
+                        estado["url_endpoint"] = response.url
+                    if estado["primeira_resposta"] is None:
+                        estado["primeira_resposta"] = response.json()
+            except Exception:
+                pass
+
+        page.on("request", on_request)
+        page.on("response", on_response)
+
+        print(f"Acessando {URL_PROSAS} ...")
+        resp = page.goto(URL_PROSAS, wait_until="domcontentloaded", timeout=60000)
+        print(f"HTTP status: {resp.status if resp else 'N/A'} | Título: {page.title()}")
+
+        # Aguarda o carregamento inicial dos editais na própria página pública
+        for _ in range(20):
+            if estado["primeira_resposta"] is not None:
+                break
+            page.wait_for_timeout(500)
+
+        if estado["primeira_resposta"] is None:
+            print("ERRO: A página abriu, mas o carregamento inicial de editais não chegou em 10s.")
+            browser.close()
+            return []
+
+        novos_p1 = processar_payload_prosas(estado["primeira_resposta"], coletados, log_schema=True)
+        meta = estado["primeira_resposta"].get("meta") if isinstance(estado["primeira_resposta"], dict) else {}
+        print(f"Página 1: +{novos_p1} editais (total: {len(coletados)}) | meta={meta}")
+
+        url_base = estado["url_endpoint"] or (
+            "https://prosas.com.br/selecao/api/v2/third_party/oportunidades/inscricoes_abertas"
+            "?include=area_interesses%2Cincentivador&page%5Bpage%5D=1&page%5Bsize%5D=20&sort="
+        )
+
+        # Avança as páginas dentro da própria sessão do navegador (100% gratuito)
+        for pagina in range(2, MAX_PAGINAS + 1):
+            if len(coletados) >= MAX_EDITAIS:
+                print(f"Limite configurado de {MAX_EDITAIS} editais atingido.")
+                break
+
+            url_pag = montar_url_pagina(url_base, pagina)
+            resultado = page.evaluate(
+                """async ({ url, auth }) => {
+                    const headers = { 'Accept': 'application/json' };
+                    if (auth) headers['Authorization'] = auth;
+                    const r = await fetch(url, { headers, credentials: 'include' });
+                    let body = null;
+                    try { body = await r.json(); } catch (e) {}
+                    return { ok: r.ok, status: r.status, body };
+                }""",
+                {"url": url_pag, "auth": estado["auth"]},
+            )
+
+            if not resultado or not resultado.get("ok") or not resultado.get("body"):
+                print(f"Página {pagina} encerrada (status={resultado.get('status') if resultado else 'erro'}).")
+                break
+
+            qtd_na_pagina = len(resultado["body"].get("data") or [])
+            if qtd_na_pagina == 0:
+                print(f"Página {pagina} vazia — fim da lista de editais abertos.")
+                break
+
+            novos = processar_payload_prosas(resultado["body"], coletados)
+            print(f"Página {pagina}: +{novos} novos (total: {len(coletados)})")
+
+            if novos == 0:
+                break
+
+            page.wait_for_timeout(400)
+
+        browser.close()
+
+    return list(coletados.values())[:MAX_EDITAIS]
+
+
+def main():
+    editais = coletar_prosas()
+    print(f"Total coletado nesta execução: {len(editais)}")
+
+    if len(editais) < 10 and os.path.exists(ARQUIVO_SAIDA):
+        try:
+            with open(ARQUIVO_SAIDA, "r", encoding="utf-8") as f:
+                antigo = json.load(f)
+            qtd_antiga = len(antigo.get("editais", [])) if isinstance(antigo, dict) else len(antigo)
+            if qtd_antiga > len(editais):
+                print(f"AVISO: Coleta retornou {len(editais)} itens (base anterior tinha {qtd_antiga}). Mantendo base anterior.")
+                sys.exit(1)
+        except Exception:
+            pass
+
+    if len(editais) == 0:
+        print("ERRO: Nenhum edital foi coletado da PROSAS.")
+        sys.exit(1)
+
+    tz_br = timezone(timedelta(hours=-3))
+    saida = {
+        "fonte": URL_PROSAS,
+        "atualizado_em": datetime.now(tz_br).isoformat(),
+        "total": len(editais),
+        "total_editais": len(editais),
+        "editais": editais,
+    }
+
+    with open(ARQUIVO_SAIDA, "w", encoding="utf-8") as f:
+        json.dump(saida, f, ensure_ascii=False, indent=2)
+
+    print(f"Sucesso! {len(editais)} editais salvos em {ARQUIVO_SAIDA}.")
+
+
+if __name__ == "__main__":
+    main()
