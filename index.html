@@ -220,6 +220,21 @@
             Com Data Limite
           </button>
         </div>
+
+        <div class="flex flex-wrap items-center gap-2">
+          <span class="text-[11px] font-semibold uppercase tracking-wider text-slate-400 mr-1">Internacionais:</span>
+          <button id="btn-intl-all" onclick="setInternationalMode('all')" class="px-3 py-1.5 rounded-xl text-xs font-semibold bg-slate-800 text-white border border-slate-600 transition-all">
+            Todos
+          </button>
+          <button id="btn-intl-only" onclick="setInternationalMode('only')" title="Recursos de instituições estrangeiras" class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-indigo-500/15 text-indigo-300 border border-indigo-500/30 hover:bg-indigo-500/25 transition-all">
+            <i data-lucide="globe" class="w-3.5 h-3.5"></i>
+            <span>Internacionais</span>
+            <span id="badge-international-count" class="px-1.5 py-0.5 rounded-md text-[10px] bg-indigo-500/20 font-bold">0</span>
+          </button>
+          <button id="btn-intl-national" onclick="setInternationalMode('national')" class="px-3 py-1.5 rounded-xl text-xs font-semibold bg-slate-900 text-slate-400 border border-slate-700 hover:text-white transition-all">
+            Nacionais
+          </button>
+        </div>
       </div>
     </section>
 
@@ -1077,6 +1092,7 @@
     let allGrants = [...SEED_GRANTS];
     let selectedArea = 'Todas as Áreas';
     let alwaysOpenMode = 'all'; // 'all' | 'only' | 'deadline'
+    let internationalMode = 'all'; // 'all' | 'only' | 'national'
     let viewMode = 'cards';
     let currentPage = 1;
     const PAGE_SIZE = 24;
@@ -1166,6 +1182,8 @@
         valorTotal: Number(String(raw.valorTotal ?? raw.valor_total ?? 0).replace(/[^\d.-]/g, '')) || 0,
         valorProjeto: Number(String(raw.valorProjeto ?? raw.valor_por_projeto ?? 0).replace(/[^\d.-]/g, '')) || 0,
         abrangencia: raw.abrangencia || 'Nacional',
+        internacional: raw.internacional === true || String(raw.internacional).toLowerCase() === 'true',
+        moeda: raw.moeda || 'BRL',
         link: raw.link || 'https://prosas.com.br/editais'
       };
     }
@@ -1280,6 +1298,15 @@
       renderDashboard();
     }
 
+    function setInternationalMode(mode) {
+      internationalMode = mode;
+      currentPage = 1;
+      document.getElementById('btn-intl-all').className = mode === 'all' ? 'px-3 py-1.5 rounded-xl text-xs font-semibold bg-slate-700 text-white border border-slate-500' : 'px-3 py-1.5 rounded-xl text-xs font-semibold bg-slate-900 text-slate-400 border border-slate-700';
+      document.getElementById('btn-intl-only').className = mode === 'only' ? 'inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold bg-indigo-500 text-white border border-indigo-400' : 'inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-indigo-500/15 text-indigo-300 border border-indigo-500/30';
+      document.getElementById('btn-intl-national').className = mode === 'national' ? 'px-3 py-1.5 rounded-xl text-xs font-semibold bg-slate-700 text-white border border-slate-500' : 'px-3 py-1.5 rounded-xl text-xs font-semibold bg-slate-900 text-slate-400 border border-slate-700';
+      renderDashboard();
+    }
+
     function toggleAlwaysOpenFilter() {
       setAlwaysOpenMode(alwaysOpenMode === 'only' ? 'all' : 'only');
     }
@@ -1302,6 +1329,8 @@
         if (selectedArea !== 'Todas as Áreas' && g.area !== selectedArea) return false;
         if (alwaysOpenMode === 'only' && !g.sempreAberto) return false;
         if (alwaysOpenMode === 'deadline' && g.sempreAberto) return false;
+        if (internationalMode === 'only' && !g.internacional) return false;
+        if (internationalMode === 'national' && g.internacional) return false;
 
         if (search) {
           const hay = `${g.nome} ${g.financiadora} ${g.resumo} ${g.area} ${g.abrangencia} ${g.quemPode.join(' ')}`.toLowerCase();
@@ -1350,6 +1379,9 @@
       document.getElementById('kpi-count-sub').textContent = `De ${allGrants.length} abertos (cap. ${PSCA_CONFIG.maxGrants})`;
       document.getElementById('kpi-always-open').textContent = alwaysOpenCount;
       document.getElementById('badge-always-open-count').textContent = totalAlwaysAll;
+      const totalIntlAll = allGrants.filter(g => g.internacional).length;
+      const badgeIntl = document.getElementById('badge-international-count');
+      if (badgeIntl) badgeIntl.textContent = totalIntlAll;
       document.getElementById('kpi-total-value').textContent = totalVal > 0 ? formatBRL(totalVal) : 'R$ 0';
       document.getElementById('kpi-avg-ticket').textContent = avgTicket > 0 ? formatBRL(avgTicket) : 'R$ 0';
       document.getElementById('kpi-critical').textContent = critical;
@@ -1429,12 +1461,12 @@
           const dl = getDeadlineBadge(g);
           const safeId = escapeHtml(g.id);
           return `
-            <article class="bg-[#1E293B] border ${g.sempreAberto ? 'border-emerald-500/40' : 'border-[#334155]'} hover:border-amber-500/60 rounded-2xl p-5 flex flex-col justify-between shadow-lg transition-all">
+            <article class="bg-[#1E293B] border ${g.internacional ? 'border-indigo-500/40' : (g.sempreAberto ? 'border-emerald-500/40' : 'border-[#334155]')} hover:border-amber-500/60 rounded-2xl p-5 flex flex-col justify-between shadow-lg transition-all">
               <div>
                 <div class="flex items-center justify-between gap-2 flex-wrap mb-3">
                   <div class="flex items-center gap-1.5 flex-wrap">
                     <span class="px-2.5 py-0.5 rounded-full text-[11px] font-semibold border ${st.bg} ${st.text} ${st.border}">${escapeHtml(g.area)}</span>
-                    <span class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-slate-800 text-slate-300 border border-slate-700">${escapeHtml(g.abrangencia)}</span>
+                    <span class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-slate-800 text-slate-300 border border-slate-700">${escapeHtml(g.abrangencia)}</span>${g.internacional ? ' <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-indigo-500/20 text-indigo-300 border border-indigo-400/40"><i data-lucide="globe" class="w-3 h-3"></i>Internacional</span>' : ''}
                   </div>
                   <span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold border ${dl.classes}"><span class="w-1.5 h-1.5 rounded-full ${dl.dot}"></span>${dl.label}</span>
                 </div>
@@ -1474,7 +1506,7 @@
             <tr class="hover:bg-slate-800/50">
               <td class="py-3 px-4 max-w-xs">
                 <p class="font-semibold text-white text-xs sm:text-sm">${escapeHtml(g.nome)}</p>
-                <p class="text-xs text-amber-400/90">${escapeHtml(g.financiadora)} • <span class="text-slate-400">${escapeHtml(g.abrangencia)}</span></p>
+                <p class="text-xs text-amber-400/90">${escapeHtml(g.financiadora)} • <span class="text-slate-400">${escapeHtml(g.abrangencia)}</span>${g.internacional ? ' <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-indigo-500/20 text-indigo-300 border border-indigo-400/40"><i data-lucide="globe" class="w-3 h-3"></i>Internacional</span>' : ''}</p>
               </td>
               <td class="py-3 px-4 whitespace-nowrap"><span class="px-2 py-0.5 rounded-full text-[10px] font-semibold border ${st.bg} ${st.text} ${st.border}">${escapeHtml(g.area)}</span></td>
               <td class="py-3 px-4 text-xs text-slate-300">${escapeHtml(g.quemPode.join(', '))}</td>
@@ -1516,6 +1548,13 @@
       document.getElementById('filter-urgency').value = 'Todos';
       document.getElementById('filter-sort').value = 'deadline';
       renderUfQuickPills();
+      internationalMode = 'all';
+      const bIntlAll = document.getElementById('btn-intl-all');
+      const bIntlOnly = document.getElementById('btn-intl-only');
+      const bIntlNat = document.getElementById('btn-intl-national');
+      if (bIntlAll) bIntlAll.className = 'px-3 py-1.5 rounded-xl text-xs font-semibold bg-slate-700 text-white border border-slate-500';
+      if (bIntlOnly) bIntlOnly.className = 'inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-indigo-500/15 text-indigo-300 border border-indigo-500/30';
+      if (bIntlNat) bIntlNat.className = 'px-3 py-1.5 rounded-xl text-xs font-semibold bg-slate-900 text-slate-400 border border-slate-700';
       setAlwaysOpenMode('all');
     }
 
@@ -1566,7 +1605,7 @@
       const dl = getDeadlineBadge(g);
       document.getElementById('modal-badges').innerHTML = `
         <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold border ${st.bg} ${st.text} ${st.border}">${escapeHtml(g.area)}</span>
-        <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-slate-800 text-slate-300 border border-slate-700">${escapeHtml(g.abrangencia)}</span>
+        <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-slate-800 text-slate-300 border border-slate-700">${escapeHtml(g.abrangencia)}</span>${g.internacional ? ' <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-indigo-500/20 text-indigo-300 border border-indigo-400/40"><i data-lucide="globe" class="w-3 h-3"></i>Internacional</span>' : ''}
         <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold border ${dl.classes}">${dl.label}</span>
       `;
       document.getElementById('modal-title').textContent = g.nome;
