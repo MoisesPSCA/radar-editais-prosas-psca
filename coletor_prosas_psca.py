@@ -172,19 +172,48 @@ def normalizar_perfis(attrs: dict, texto_geral: str) -> list:
         elif len(bl) <= 35:
             adicionar(str(b).strip())
 
-    # 3. Fallback leve pelo texto geral caso a API não detalhe os perfis
-    if not perfis:
-        tl = (texto_geral or "").lower()
-        if "pessoa física" in tl or "pessoas físicas" in tl:
-            adicionar("Pessoa Física")
-        if "mei" in re.findall(r"\bmei\b", tl):
-            adicionar("MEI")
-        if "osc" in re.findall(r"\bosc\b", tl) or "ong" in re.findall(r"\bong\b", tl) or "sem fins lucrativos" in tl:
-            adicionar("OSC / ONG")
-        if "empresa" in tl or "pessoa jurídica" in tl:
+    # 3. Análise textual abrangente sobre texto_geral (enriquece com todos os perfis encontrados)
+    tl = (texto_geral or "").lower()
+    if tl.strip():
+        padroes_perfis = [
+            (
+                "OSC / ONG",
+                r"\boscs?\b|\bongs?\b|\boscips?\b|organizaç(?:ão|ões)\s+da\s+sociedade\s+civil|sem\s+fins\s+lucrativos|sem\s+fins\s+econômicos|terceiro\s+setor|\bmrosc\b|termo\s+de\s+colaboração|termo\s+de\s+fomento|associaç(?:ão|ões)|fundaç(?:ão|ões)\s+privad|instituto(?:s)?\s+(?:sem\s+fins|cultura|socia)|entidades?\s+(?:culturais|sociais|beneficentes|filantrópicas|sem\s+fins|de\s+assistência)|escolas?\s+de\s+samba|pontos?\s+de\s+cultura",
+            ),
+            (
+                "MEI",
+                r"\bmeis?\b|microempreendedor(?:es)?\s+individua(?:l|is)",
+            ),
+            (
+                "Pessoa Física",
+                r"pessoas?\s+físicas?|pessoas?\s+naturais?|\bpf\b|\bcpf\b|artistas?|agentes?\s+culturais?|produtores?\s+culturais?|mestres?\s+da\s+cultura|pesquisadores?|pesquisadoras?|bolsistas?|jornalistas?|escritores?|autores?|cineastas?|músicos?|atletas?|criadores?|profissionais?\s+autônomos?|inscrição\s+individual",
+            ),
+            (
+                "Empresa",
+                r"empresas?|com\s+fins\s+lucrativos|startups?|microempresas?|pequenas?\s+empresas?|médias?\s+empresas?|negócios?\s+de\s+impacto|produtoras?\s+(?:culturais?|audiovisuais?)|editoras?|cooperativas?|pessoas?\s+jurídicas?(?!\s+(?:de\s+direito\s+privado\s+)?sem\s+fins)|\bpjs?\b",
+            ),
+            (
+                "Coletivos",
+                r"coletivos?|grupos?\s+(?:culturais|artísticos|informais|comunitários|musicais|teatrais|de\s+dança|populares)|sem\s+constituição\s+jurídica|sem\s+cnpj|comunidades?\s+(?:tradicionais|quilombolas|indígenas)|companhias?\s+(?:de\s+reis|de\s+teatro|de\s+dança|artísticas?)|bandas?\s+(?:musicais|independentes)",
+            ),
+            (
+                "Órgão Público",
+                r"órgãos?\s+públicos?|órgãos?/entidades?\s+da\s+administração\s+pública|entidades?\s+públicas?|instituições?\s+públicas?|entes?\s+públicos?|entes?\s+federados?|consórcios?\s+públicos?|prefeituras?|governos?\s+(?:municipais?|estaduais?)|secretarias?\s+(?:municipais?|estaduais?)|escolas?\s+públicas?",
+            ),
+            (
+                "Instituição de Ensino / Pesquisa",
+                r"universidades?|instituições?\s+de\s+ensino|instituições?\s+científicas?|\bicts?\b|centros?\s+de\s+pesquisa|faculdades?|hubs?\s+de\s+inovação",
+            ),
+        ]
+        for perfil, padrao in padroes_perfis:
+            if re.search(padrao, tl):
+                adicionar(perfil)
+        tl_sem_mei = re.sub(r"microempreendedor(?:es)?\s+individua(?:l|is)", "", tl)
+        if re.search(r"empreendedores?", tl_sem_mei):
             adicionar("Empresa")
 
-    return perfis or ["Consultar Edital"]
+    perfis_reais = [p for p in perfis if p and p != "Consultar Edital"]
+    return perfis_reais or ["Consultar Edital"]
 
 
 def normalizar_abrangencia(attrs: dict, texto_geral: str) -> str:
@@ -511,6 +540,9 @@ def enriquecer_editais(editais: list, auth: str | None) -> None:
                     if isinstance(attrs, dict):
                         if idx == 0:
                             print("Campos detalhe 1º edital:", list(attrs.keys()))
+                            rels = data.get("relationships") if isinstance(data, dict) else None
+                            if isinstance(rels, dict) and rels:
+                                print("Relacionamentos detalhe 1º edital:", list(rels.keys()))
 
                         if edital.get("valorTotal", 0) == 0:
                             vt = limpar_numero(
@@ -566,16 +598,19 @@ def enriquecer_editais(editais: list, auth: str | None) -> None:
                                 edital["dataFim"] = df
                                 edital["sempreAberto"] = False
 
-                        texto_geral = f"{edital.get('nome', '')} {edital.get('resumo', '')}"
+                        areas_txt = " ".join(edital.get("areas") or [])
+                        texto_geral = f"{edital.get('nome', '')} {edital.get('resumo', '')} {areas_txt}"
                         if not edital.get("abrangencia") or edital.get("abrangencia") == "Nacional":
                             nova_abr = normalizar_abrangencia(attrs, texto_geral)
                             if nova_abr:
                                 edital["abrangencia"] = nova_abr
 
-                        if not edital.get("quemPode") or edital.get("quemPode") == ["Consultar Edital"]:
-                            novos_perfis = normalizar_perfis(attrs, texto_geral)
-                            if novos_perfis and novos_perfis != ["Consultar Edital"]:
-                                edital["quemPode"] = novos_perfis
+                        perfis_atuais = [p for p in (edital.get("quemPode") or []) if p and p != "Consultar Edital"]
+                        novos_perfis = [p for p in normalizar_perfis(attrs, texto_geral) if p and p != "Consultar Edital"]
+                        for np in novos_perfis:
+                            if np not in perfis_atuais:
+                                perfis_atuais.append(np)
+                        edital["quemPode"] = perfis_atuais or ["Consultar Edital"]
 
                         if edital.get("valorTotal", 0) == 0 or edital.get("valorProjeto", 0) == 0:
                             desc_api = limpar_html(attrs.get("descricao") or attrs.get("resumo") or "")
@@ -638,10 +673,14 @@ def enriquecer_editais(editais: list, auth: str | None) -> None:
     com_prazo = sum(1 for e in editais if e.get("dataFim"))
     com_total = sum(1 for e in editais if (e.get("valorTotal") or 0) > 0)
     com_proj = sum(1 for e in editais if (e.get("valorProjeto") or 0) > 0)
+    com_perfil = sum(1 for e in editais if e.get("quemPode") and e.get("quemPode") != ["Consultar Edital"])
+    sem_perfil = len(editais) - com_perfil
     print(
         f"Resumo enriquecimento: {com_prazo}/{len(editais)} com dataFim | "
         f"{com_total}/{len(editais)} com valorTotal > 0 | "
-        f"{com_proj}/{len(editais)} com valorProjeto > 0"
+        f"{com_proj}/{len(editais)} com valorProjeto > 0 | "
+        f"{com_perfil}/{len(editais)} com perfil identificado | "
+        f"{sem_perfil}/{len(editais)} em Consultar Edital"
     )
 
 
