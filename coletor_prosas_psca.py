@@ -64,10 +64,10 @@ def normalizar_data(valor) -> str:
     s = str(valor).strip()
     m_iso = re.search(r"(\d{4}-\d{2}-\d{2})", s)
     if m_iso:
-        return m_iso.group(1)
+        return m_iso.group(1) if int(m_iso.group(1)[:4]) < 2090 else ""
     m_br = re.search(r"(\d{2})/(\d{2})/(\d{4})", s)
     if m_br:
-        return f"{m_br.group(3)}-{m_br.group(2)}-{m_br.group(1)}"
+        return f"{m_br.group(3)}-{m_br.group(2)}-{m_br.group(1)}" if int(m_br.group(3)) < 2090 else ""
     return ""
 
 
