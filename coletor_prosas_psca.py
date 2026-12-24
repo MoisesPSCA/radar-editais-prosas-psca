@@ -278,7 +278,21 @@ def normalizar_abrangencia(attrs: dict, texto_geral: str) -> str:
 
     return s[:30] or "Nacional"
 
-
+def detectar_internacional(attrs: dict, texto_geral: str, financiadora: str = "") -> bool:
+    moeda = str(attrs.get("tipo_moeda") or "").strip().upper()
+    if moeda and moeda not in ("BRL", "R$", "REAL", "REAIS"):
+      return True
+    texto_busca = f"{financiadora} {texto_geral}"
+    if re.search(r"US\$|\bUSD\b|\bEUR\b|€|£|\bdólares\b|\bdolares\b|\beuros\b|\blibras esterlinas\b", texto_busca, re.IGNORECASE):
+      return True
+    padroes_internacionais = [
+      r"\bonu\b", r"\bunesco\b", r"\bunicef\b", r"\bpnud\b", r"\bundp\b", r"\bunfpa\b", r"\bacnur\b", r"\bunhcr\b", r"\bfao\b", r"\boms\b", r"\boit\b", r"banco mundial", r"world bank", r"\bbid\b", r"\bidb\b", r"banco interamericano", r"inter-american", r"união europeia", r"uniao europeia", r"european union", r"comissão europeia", r"european commission", r"\boea\b", r"\boei\b",
+        r"iberescena", r"ibermúsicas", r"ibermusicas", r"ibermedia", r"ibercultura", r"ibermuseus", r"iberarquivos", r"iberorquestras", r"embaixada", r"consulado", r"usaid", r"\bgiz\b", r"\bkfw\b", r"jica", r"aecid", r"british council", r"goethe", r"institut français", r"institut francais", r"instituto cervantes", r"instituto camões", r"instituto camoes", r"aliança francesa", r"alianca francesa", r"fulbright", r"daad", r"chevening", r"erasmus", r"horizon europe", r"ukaid", r"norad", r"cosude",
+        r"rainforest trust", r"ford foundation", r"fundação ford", r"fundacao ford", r"open society", r"rockefeller", r"gates foundation", r"bill & melinda", r"bloomberg", r"national geographic", r"mozilla", r"google\.org", r"ashoka", r"skoll", r"wellcome trust", r"macarthur", r"hewlett", r"packard", r"moore foundation", r"oak foundation", r"laudes foundation", r"climateworks", r"conservation international", r"fundo global", r"global fund", r"green climate fund", r"fundo verde do clima", r"\bgef\b",
+        r"prince claus", r"príncipe claus", r"principe claus", r"tinker foundation", r"rotary foundation", r"kellogg foundation", r"pulitzer center", r"luminate", r"freedom house", r"national endowment", r"governo do japão", r"governo do japao", r"governo da alemanha", r"governo do reino unido", r"governo dos estados unidos", r"governo da frança", r"governo da franca", r"governo da noruega", r"cooperação internacional", r"cooperacao internacional", r"fundo internacional", r"financiamento internacional", r"recursos internacionais", r"recurso internacional", r"instituição estrangeira", r"instituicao estrangeira", r"edital internacional", r"chamada internacional",
+    ]
+    return any(re.search(p, texto_busca, re.IGNORECASE) for p in padroes_internacionais)
+    
 def resolver_relacionamento(rels: dict, included_map: dict, chaves_possiveis: tuple) -> list:
     resultados = []
     for k, v in (rels or {}).items():
@@ -481,6 +495,8 @@ def processar_payload_prosas(payload, coletados: dict, log_schema: bool = False)
             "valorTotal": valor_total,
             "valorProjeto": valor_projeto,
             "abrangencia": normalizar_abrangencia(attrs, texto_geral),
+            "internacional": detectar_internacional(attrs, texto_geral, financiadora),
+            "moeda": str(attrs.get("tipo_moeda") or "BRL").strip() or "BRL",
             "link": link,
         }
 
@@ -600,11 +616,16 @@ def enriquecer_editais(editais: list, auth: str | None) -> None:
 
                         areas_txt = " ".join(edital.get("areas") or [])
                         texto_geral = f"{edital.get('nome', '')} {edital.get('resumo', '')} {areas_txt}"
+                        edital["internacional"] = bool(edital.get("internacional") or detectar_internacional(attrs, texto_geral, edital.get("financiadora", "")))
                         if not edital.get("abrangencia") or edital.get("abrangencia") == "Nacional":
                             nova_abr = normalizar_abrangencia(attrs, texto_geral)
                             if nova_abr:
                                 edital["abrangencia"] = nova_abr
 
+                        moeda_api = str(attrs.get("tipo_moeda") or "").strip()
+                        if moeda_api:
+                            edital["moeda"] = moeda_api
+                            
                         perfis_atuais = [p for p in (edital.get("quemPode") or []) if p and p != "Consultar Edital"]
                         novos_perfis = [p for p in normalizar_perfis(attrs, texto_geral) if p and p != "Consultar Edital"]
                         for np in novos_perfis:
@@ -675,12 +696,14 @@ def enriquecer_editais(editais: list, auth: str | None) -> None:
     com_proj = sum(1 for e in editais if (e.get("valorProjeto") or 0) > 0)
     com_perfil = sum(1 for e in editais if e.get("quemPode") and e.get("quemPode") != ["Consultar Edital"])
     sem_perfil = len(editais) - com_perfil
+    internacionais = sum(1 for e in editais if e.get("internacional"))
     print(
         f"Resumo enriquecimento: {com_prazo}/{len(editais)} com dataFim | "
         f"{com_total}/{len(editais)} com valorTotal > 0 | "
         f"{com_proj}/{len(editais)} com valorProjeto > 0 | "
         f"{com_perfil}/{len(editais)} com perfil identificado | "
         f"{sem_perfil}/{len(editais)} em Consultar Edital"
+                f" | {internacionais}/{len(editais)} internacionais"
     )
 
 
