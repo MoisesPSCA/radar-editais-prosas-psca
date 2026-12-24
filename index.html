@@ -170,32 +170,9 @@
       </div>
 
       <!-- KPI 3: Montante Total -->
-      <div class="bg-[#1E293B] border border-[#334155] rounded-2xl p-4 shadow-lg">
-        <div class="flex items-start justify-between">
-          <div>
-            <p class="text-[11px] font-semibold uppercase tracking-wider text-slate-400">Montante Disponível</p>
-            <h2 id="kpi-total-value" class="text-xl sm:text-2xl font-extrabold text-[#FBBF24] mt-1.5">R$ 0</h2>
-            <p class="text-[11px] text-slate-400 mt-1">Soma dos editais filtrados</p>
-          </div>
-          <div class="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/20 text-amber-400">
-            <i data-lucide="landmark" class="w-4 h-4"></i>
-          </div>
-        </div>
-      </div>
-
-      <!-- KPI 4: Ticket Médio -->
-      <div class="bg-[#1E293B] border border-[#334155] rounded-2xl p-4 shadow-lg">
-        <div class="flex items-start justify-between">
-          <div>
-            <p class="text-[11px] font-semibold uppercase tracking-wider text-slate-400">Ticket Médio / Proj.</p>
-            <h2 id="kpi-avg-ticket" class="text-xl sm:text-2xl font-extrabold text-teal-400 mt-1.5">R$ 0</h2>
-            <p class="text-[11px] text-slate-400 mt-1">Média de teto informado</p>
-          </div>
-          <div class="p-2.5 rounded-xl bg-teal-500/10 border border-teal-500/20 text-teal-400">
-            <i data-lucide="trending-up" class="w-4 h-4"></i>
-          </div>
-        </div>
-      </div>
+       <div class="bg-[#1E293B] border border-[#334155] rounded-2xl p-4 shadow-lg overflow-hidden"><div class="flex items-center justify-between gap-2"><p class="text-[11px] font-semibold uppercase tracking-wider text-slate-400 min-w-0">Montante Disponível</p><div class="shrink-0 p-2 rounded-xl bg-amber-500/10 border border-amber-500/20 text-amber-400"><i data-lucide="landmark" class="w-4 h-4"></i></div></div><h2 id="kpi-total-value" class="min-w-0 text-[clamp(0.95rem,1.25vw,1.35rem)] font-extrabold text-[#FBBF24] mt-1.5 tabular-nums leading-tight break-words">R$ 0</h2><p class="text-[11px] text-slate-400 mt-1">Soma dos editais filtrados</p></div>
+            <!-- KPI 4: Ticket Médio -->
+            <div class="bg-[#1E293B] border border-[#334155] rounded-2xl p-4 shadow-lg overflow-hidden"><div class="flex items-center justify-between gap-2"><p class="text-[11px] font-semibold uppercase tracking-wider text-slate-400 min-w-0">Ticket Médio / Proj.</p><div class="shrink-0 p-2 rounded-xl bg-teal-500/10 border border-teal-500/20 text-teal-400"><i data-lucide="trending-up" class="w-4 h-4"></i></div></div><h2 id="kpi-avg-ticket" class="min-w-0 text-[clamp(0.95rem,1.25vw,1.35rem)] font-extrabold text-teal-400 mt-1.5 tabular-nums leading-tight break-words">R$ 0</h2><p class="text-[11px] text-slate-400 mt-1">Média de teto informado</p></div>
 
       <!-- KPI 5: Prazos Críticos -->
       <div onclick="filterUrgentQuick()" class="cursor-pointer bg-[#1E293B] border border-rose-500/35 hover:border-rose-400 rounded-2xl p-4 shadow-lg transition-all">
