@@ -371,7 +371,7 @@ def processar_payload_prosas(payload, coletados: dict, log_schema: bool = False)
             or attrs.get("sobre")
             or attrs.get("apresentacao")
             or ""
-        )[:420]
+        )[:1000]
         if not resumo:
             resumo = RESUMO_PADRAO
 
@@ -545,7 +545,7 @@ def enriquecer_editais(editais: list, auth: str | None) -> None:
                                 or attrs.get("sobre")
                                 or attrs.get("apresentacao")
                                 or ""
-                            )[:420]
+                            )[:1000]
                             if res:
                                 edital["resumo"] = res
 
@@ -607,7 +607,7 @@ def enriquecer_editais(editais: list, auth: str | None) -> None:
                         if not edital.get("resumo") or edital.get("resumo") == RESUMO_PADRAO:
                             m_desc = re_meta_desc.search(html)
                             if m_desc:
-                                desc_limpa = limpar_html(m_desc.group(1))[:420]
+                                desc_limpa = limpar_html(m_desc.group(1))[:1000]
                                 if desc_limpa:
                                     edital["resumo"] = desc_limpa
 
